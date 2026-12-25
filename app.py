@@ -136,6 +136,15 @@ html, body, [class*="css"] { font-family: 'Noto Sans KR', sans-serif; }
 .stApp [data-testid="stExpander"] summary p,
 .stApp [data-testid="stExpander"] summary span { color: #E2E8F0 !important; }
 .stApp [data-testid="stExpander"] { border-color: #334155 !important; }
+.stApp [data-testid="stExpander"] details,
+.stApp [data-testid="stExpander"] details[open] { border-color: #334155 !important; background-color: transparent !important; }
+.stApp [data-testid="stExpander"] details summary,
+.stApp [data-testid="stExpander"] details[open] summary,
+.stApp [data-testid="stExpander"] details summary:hover,
+.stApp [data-testid="stExpander"] details summary:focus {
+    background-color: rgba(30, 41, 59, 0.55) !important;
+    color: #E2E8F0 !important;
+}
 .stApp [data-testid="stTooltipIcon"] button,
 .stApp [data-testid="stTooltipIcon"] svg { color: #CBD5E1 !important; fill: #CBD5E1 !important; }
 
