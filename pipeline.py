@@ -677,6 +677,31 @@ def debug_image_endpoints(prompt: str = "a modern construction site at sunrise, 
         except Exception as e:
             results.append({"name": f"cosmos 후보 {url}", "url": url, "status": 0,
                             "detail": f"{type(e).__name__}: {str(e)[:150]}"})
+
+    # 콘텐츠 필터(가드레일) 진단: FLUX 엔드포인트에 프롬프트 변형을 보내 finishReason 비교
+    flux_ep = next((e for e in NVIDIA_IMAGE_ENDPOINTS if e.get("kind") == "flux"), None)
+    if flux_ep:
+        variants = [
+            "a modern highway construction site with excavators at golden hour",
+            "a modern highway construction site with excavators at golden hour, photorealistic",
+            "a modern highway construction site with excavators at golden hour, photorealistic, no text, no letters, no words, no symbols, no signs, no labels",
+            "a bridge pier rebar cage being inspected by an engineer in a hard hat",
+        ]
+        for pv in variants:
+            payload = dict(flux_ep["payload"])
+            payload["prompt"] = pv[: flux_ep.get("max_prompt", 9000)]
+            try:
+                r = requests.post(flux_ep["url"], headers=headers, json=payload, timeout=180)
+                fr = _nvidia_finish_reason(r.json()) if r.status_code == 200 else None
+                results.append({
+                    "name": f"프롬프트 시험: {pv[:45]}…",
+                    "url": flux_ep["url"],
+                    "status": r.status_code,
+                    "detail": f"finishReason={fr!r}",
+                })
+            except Exception as e:
+                results.append({"name": f"프롬프트 시험: {pv[:45]}…", "url": flux_ep["url"], "status": 0,
+                                "detail": f"{type(e).__name__}: {str(e)[:150]}"})
     return results
 
 
