@@ -538,15 +538,25 @@ def _extract_nvidia_image_b64(data: dict) -> str:
         return b64_data
     artifacts = data.get("artifacts") or []
     if artifacts:
-        finish = artifacts[0].get("finishReason", "")
-        if finish and finish != "SUCCESS":
+        art = artifacts[0]
+        finish = str(art.get("finishReason") or "").upper()
+        if finish == "ERROR":
             return ""
-        return artifacts[0].get("base64", "")
+        # finishReason 이 SUCCESS 가 아니어도(CONTENT_FILTERED 등) base64 가 있으면 반환하고,
+        # 값 자체는 generate_image_from_nvidia 로그/LAST_IMAGE_ERROR 에 남긴다.
+        return art.get("base64") or ""
     if isinstance(data.get("data"), list) and data["data"]:
         return data["data"][0].get("b64_json") or data["data"][0].get("url", "")
     if data.get("image"):
         return data["image"]
     return ""
+
+
+def _nvidia_finish_reason(data: dict):
+    artifacts = data.get("artifacts") or []
+    if artifacts:
+        return artifacts[0].get("finishReason")
+    return None
 
 
 def generate_image_from_nvidia(prompt: str, idx: int) -> str:
@@ -585,9 +595,12 @@ def generate_image_from_nvidia(prompt: str, idx: int) -> str:
                 continue
 
             data = response.json()
+            finish_reason = _nvidia_finish_reason(data)
             b64_data = _extract_nvidia_image_b64(data)
+            if finish_reason and str(finish_reason).upper() != "SUCCESS":
+                print(f"[NVIDIA image] {name} finishReason={finish_reason!r}")
             if not b64_data:
-                msg = f"{name}: 응답에 이미지 없음 — {str(data)[:160]}"
+                msg = f"{name}: 응답에 이미지 없음 (finishReason={finish_reason!r}) — {str(data)[:160]}"
                 errors.append(msg)
                 print(f"NVIDIA image: {msg}")
                 continue
@@ -631,13 +644,39 @@ def debug_image_endpoints(prompt: str = "a modern construction site at sunrise, 
             detail = r.text[:300]
             if r.status_code == 200:
                 try:
-                    has_img = bool(_extract_nvidia_image_b64(r.json()))
-                    detail = f"이미지 {'생성됨' if has_img else '없음'} — {detail[:120]}"
+                    j = r.json()
+                    has_img = bool(_extract_nvidia_image_b64(j))
+                    detail = (
+                        f"이미지 {'생성됨' if has_img else '없음'} · finishReason={_nvidia_finish_reason(j)!r}"
+                        f" · keys={list(j.keys())} · {detail[:120]}"
+                    )
                 except Exception:
                     pass
             results.append({"name": name, "url": ep["url"], "status": r.status_code, "detail": detail})
         except Exception as e:
             results.append({"name": name, "url": ep["url"], "status": 0, "detail": f"{type(e).__name__}: {str(e)[:200]}"})
+
+    # cosmos3-nano 라우트 후보 점검 (문서상 경로가 404를 반환할 때를 대비)
+    cosmos_candidates = [
+        "https://ai.api.nvidia.com/v1/cosmos/nvidia/cosmos3-nano",
+        "https://integrate.api.nvidia.com/v1/cosmos/nvidia/cosmos3-nano",
+        "https://ai.api.nvidia.com/v1/cosmos/cosmos3-nano",
+    ]
+    cosmos_payload = {
+        "model_mode": "text2image",
+        "prompt": prompt[:6000],
+        "num_inference_steps": 50,
+        "guidance_scale": 4,
+        "resolution": "720_16_9",
+    }
+    for url in cosmos_candidates:
+        try:
+            r = requests.post(url, headers=headers, json=cosmos_payload, timeout=180)
+            results.append({"name": f"cosmos 후보 {url.split('//')[1]}", "url": url, "status": r.status_code,
+                            "detail": r.text[:200]})
+        except Exception as e:
+            results.append({"name": f"cosmos 후보 {url}", "url": url, "status": 0,
+                            "detail": f"{type(e).__name__}: {str(e)[:150]}"})
     return results
 
 

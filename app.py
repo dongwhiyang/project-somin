@@ -372,7 +372,7 @@ if _debug_on:
     with st.expander("🩺 NVIDIA API 연결 점검 (디버그)", expanded=True):
         if st.button("1) 이미지 엔드포인트 점검", key="dbg_img_probe"):
             for r in _pipeline_module.debug_image_endpoints():
-                st.write(f"**{r['name']}** — HTTP {r['status']} · {r['detail'][:200]}")
+                st.write(f"**{r['name']}** — HTTP {r['status']} · {r['detail'][:280]}")
         if st.button("2) 샘플 삽화 1장 생성", key="dbg_img_gen"):
             with st.spinner("샘플 삽화 생성 중..."):
                 _p = _pipeline_module.generate_image_from_nvidia(
