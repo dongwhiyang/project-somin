@@ -14,7 +14,7 @@ news, n_count, _ = fetch_news_data()
 print(f"   - Anchor Data: {a_count} files loaded")
 print(f"   - News Data: {n_count} items collected")
 
-print("\n[2] Topic Generation Test (Llama 3)...")
+print("\n[2] Topic Generation Test (Gemini 2.5 Flash)...")
 try:
     topics = call_llama_for_topics(anchor, news)
     print("\n=== [Success] Topics Generated ===")

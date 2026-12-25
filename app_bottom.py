@@ -27,8 +27,8 @@ if st.session_state.phase == 0:
             with st.spinner("🏢 정부 공공 API 데이터를 수집하고 있습니다..."):
                 gov_data_text, gov_count = collect_gov_data(topic_only)
             
-            # 2단계: DeepSeek 초안
-            with st.spinner("📝 DeepSeek V4가 공통 기술 초안을 작성하고 있습니다..."):
+            # 2단계: Gemini 초안
+            with st.spinner("📝 Gemini 2.5 Flash가 공통 기술 초안을 작성하고 있습니다..."):
                 try:
                     draft = generate_draft(topic_only, combined_text, gov_data_text)
                     st.session_state.draft_text = draft
@@ -36,31 +36,31 @@ if st.session_state.phase == 0:
                     st.error(f"초안 작성 중 오류: {e}")
                     st.stop()
             
-            # 3단계: 다중 관점 비판 (Gemini + Llama)
-            with st.spinner("🔍 Gemini 1.5 Pro(논리)와 Llama 3 70B(가독성)가 초안을 비판하고 있습니다..."):
+            # 3단계: 다중 관점 비판 (Gemini 2인 편집장)
+            with st.spinner("🔍 Gemini(논리)와 Gemini(가독성) 편집장이 초안을 비판하고 있습니다..."):
                 try:
                     critique_g = critique_with_gemini(draft, topic_only)
                 except Exception as e:
-                    critique_g = f"[Gemini 비판 실패] {e}"
+                    critique_g = f"[Gemini 논리 비판 실패] {e}"
                     
                 try:
                     from pipeline import critique_with_llama
                     critique_l = critique_with_llama(draft, topic_only)
                 except Exception as e:
-                    critique_l = f"[Llama 비판 실패] {e}"
+                    critique_l = f"[Gemini 가독성 비판 실패] {e}"
                     
-                st.session_state.combined_critique = f"【논리/팩트 비판 (Gemini 1.5 Pro)】\n{critique_g}\n\n---\n\n【가독성/문체 비판 (Llama 3 70B)】\n{critique_l}"
+                st.session_state.combined_critique = f"【논리/팩트 비판 (Gemini)】\n{critique_g}\n\n---\n\n【가독성/문체 비판 (Gemini)】\n{critique_l}"
             
             # 4단계: 트랙 A & B 병렬 수정
             critique_text = st.session_state.combined_critique
             
-            with st.spinner("🤖 트랙 A: DeepSeek V4가 통합 비판을 수용하여 초안을 수정합니다..."):
+            with st.spinner("🤖 트랙 A: Gemini가 통합 비판을 수용하여 초안을 수정합니다..."):
                 try:
                     st.session_state.track_a_text = revise_draft(draft, critique_text, topic_only)
                 except Exception as e:
                     st.session_state.track_a_text = f"[트랙 A 오류] {e}"
                     
-            with st.spinner("🦙 트랙 B: Llama 3 70B가 통합 비판을 수용하여 초안을 수정합니다..."):
+            with st.spinner("🦙 트랙 B: Gemini가 통합 비판을 수용하여 초안을 수정합니다..."):
                 try:
                     from pipeline import revise_with_llama
                     st.session_state.track_b_text = revise_with_llama(draft, critique_text, topic_only)
@@ -79,19 +79,19 @@ if st.session_state.phase == 1:
     st.markdown("### ⚔️ [Phase 1] 다중 에이전트 수정본 경쟁")
     st.markdown("통합 비판문을 바탕으로 작성된 두 가지 수정본을 비교하고, 최종 발행할 버전을 선택해 주세요.")
     
-    with st.expander("🔍 통합 비판문 확인 (Gemini + Llama 3)", expanded=False):
+    with st.expander("🔍 통합 비판문 확인 (Gemini)", expanded=False):
         st.markdown(st.session_state.combined_critique)
         
     col_a, col_b = st.columns(2)
     
     with col_a:
-        st.markdown("#### 🤖 트랙 A (DeepSeek V4)")
+        st.markdown("#### 🤖 트랙 A (Gemini)")
         st.info("논리적 무결점과 구조화에 강점이 있습니다.")
         with st.expander("트랙 A 수정본 읽기", expanded=True):
             st.markdown(st.session_state.track_a_text)
             
     with col_b:
-        st.markdown("#### 🦙 트랙 B (Llama 3 70B)")
+        st.markdown("#### 🦙 트랙 B (Gemini)")
         st.success("유려한 문체와 뛰어난 가독성에 강점이 있습니다.")
         with st.expander("트랙 B 수정본 읽기", expanded=True):
             st.markdown(st.session_state.track_b_text)
@@ -99,7 +99,7 @@ if st.session_state.phase == 1:
     st.markdown("<br/>", unsafe_allow_html=True)
     st.markdown("### 🏆 최종 우승 트랙 선택")
     
-    winner = st.radio("어떤 수정본이 더 마음에 드시나요?", ["트랙 A (DeepSeek V4)", "트랙 B (Llama 3 70B)"], horizontal=True)
+    winner = st.radio("어떤 수정본이 더 마음에 드시나요?", ["트랙 A (Gemini)", "트랙 B (Gemini)"], horizontal=True)
     
     col_btn1, col_btn2, col_btn3 = st.columns([1, 2, 1])
     with col_btn2:

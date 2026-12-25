@@ -4,8 +4,8 @@ import streamlit as st
 import requests
 from pathlib import Path
 from bs4 import BeautifulSoup
-from openai import OpenAI
 from dotenv import load_dotenv
+from litellm import completion
 from pipeline import (
     TUNING_MODELS, check_api_key, collect_gov_data,
     generate_draft, critique_with_gemini, revise_draft,
@@ -17,14 +17,7 @@ from tistory_publisher import TistoryPublisher
 # 환경변수 로드 (.env 파일에서 API 키를 읽어옵니다)
 # ─────────────────────────────────────────────
 load_dotenv(override=True)
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
-
-# ─────────────────────────────────────────────
-# 로컬 LLM 서버 설정 (LM Studio 등)
-# 필요 시 아래 값을 수정하세요
-# ─────────────────────────────────────────────
-LOCAL_LLM_BASE_URL = "http://localhost:1234/v1"
-LOCAL_LLM_MODEL_NAME = "google/gemma-4-e4b"
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
 # ─────────────────────────────────────────────
 # 페이지 설정
@@ -334,28 +327,13 @@ def fetch_web_trends():
 
 
 # ─────────────────────────────────────────────
-# 2단계: LLM API 호출 (DeepSeek / 로컬 Gemma 분기)
+# 2단계: LLM API 호출 (Gemini)
 # ─────────────────────────────────────────────
-def call_llm_for_topics(text_data: str, web_trends: str = "", model_choice: str = "DeepSeek V4") -> dict:
+def call_llm_for_topics(text_data: str, web_trends: str = "", model_choice: str = "Gemini 2.5 Flash") -> dict:
     """
-    선택된 LLM 모델로 블로그 주제 후보 9개를 생성합니다.
-    model_choice에 따라 DeepSeek API 또는 로컬 LLM 서버로 라우팅됩니다.
+    Gemini 2.5 Flash로 블로그 주제 후보 9개를 생성합니다 (GEMINI_API_KEY).
     반환 형식: { "genres": [ { "genre": "장르명", "topics": ["주제1", "주제2", "주제3"] }, ... ] }
     """
-    # ── API 클라이언트 분기 ──
-    if model_choice == "DeepSeek V4 (상용 API)":
-        client = OpenAI(
-            api_key=DEEPSEEK_API_KEY,
-            base_url="https://api.deepseek.com",
-        )
-        model_name = "deepseek-v4-flash"
-    else:  # Gemma 4 E4b (로컬 LLM)
-        client = OpenAI(
-            api_key="lm-studio",  # 로컬 서버는 키 검증을 하지 않음
-            base_url=LOCAL_LLM_BASE_URL,
-        )
-        model_name = LOCAL_LLM_MODEL_NAME
-
     system_prompt = """당신은 토목·건설 분야 전문 블로그 에디터입니다.
 사용자가 제공하는 기출문제 데이터와 웹 트렌드 데이터를 종합 분석하여, 오늘 블로그에 포스팅하기 좋은 주제를 추천합니다.
 
@@ -398,14 +376,14 @@ def call_llm_for_topics(text_data: str, web_trends: str = "", model_choice: str 
 위 두 데이터를 종합 분석하여, 토목기사·토목시공기술사·토질및기초기술사 수험생들이 관심을 가질 블로그 주제 후보 9개를 JSON으로 응답해 주세요.
 각 주제 제목 앞에 반드시 (토목기사), (토목시공기술사), (토질및기초기술사) 중 하나를 붙여주세요."""
 
-    response = client.chat.completions.create(
-        model=model_name,
+    response = completion(
+        model="gemini/gemini-2.5-flash",
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
         temperature=0.8,
-        max_tokens=2000,
+        max_tokens=4096,
     )
 
     raw_text = response.choices[0].message.content.strip()
@@ -463,25 +441,16 @@ st.markdown(f"""
 <hr class="divider">
 """, unsafe_allow_html=True)
 
-# ─── 주제 선정 AI 모델 선택 ───
-st.markdown("### 🤖 주제 선정 AI 모델 선택")
-model_choice = st.radio(
-    "분석에 사용할 LLM을 선택하세요:",
-    options=["DeepSeek V4 (상용 API)", "Gemma 4 E4b (무료 로컬 LLM)"],
-    index=0,
-    horizontal=True,
-    help="DeepSeek V4는 클라우드 API, Gemma 4 E4b는 내 컴퓨터의 LM Studio에서 구동되는 로컬 모델입니다.",
-)
+# ─── 주제 선정 AI 모델 (Gemini) ───
+st.markdown("### 🤖 주제 선정 AI 모델")
+model_choice = "Gemini 2.5 Flash"
 
-# ─── API 키 확인 (DeepSeek 선택 시에만) ───
-if model_choice == "DeepSeek V4 (상용 API)":
-    if not DEEPSEEK_API_KEY or DEEPSEEK_API_KEY == "sk-여기에_본인_API_키를_넣으세요":
-        st.warning("🔑 `.env` 파일에 DeepSeek API 키를 설정해 주세요.")
-        st.code("# .env 파일을 열어 아래 내용을 수정하세요\nDEEPSEEK_API_KEY=sk-여기에_실제_API키를_입력", language="bash")
-        st.info("💡 API 키는 https://platform.deepseek.com 에서 발급받을 수 있습니다.")
-        st.stop()
-else:
-    st.info(f"💻 로컬 LLM 서버 주소: `{LOCAL_LLM_BASE_URL}` | 모델: `{LOCAL_LLM_MODEL_NAME}`")
+# ─── API 키 확인 ───
+if not GEMINI_API_KEY:
+    st.warning("🔑 `.env` 파일에 Gemini API 키를 설정해 주세요.")
+    st.code("# .env 파일을 열어 아래 내용을 수정하세요\nGEMINI_API_KEY=여기에_Gemini_API키를_입력", language="bash")
+    st.info("💡 API 키는 https://aistudio.google.com/apikey 에서 발급받을 수 있습니다.")
+    st.stop()
 
 st.markdown('<hr class="divider">', unsafe_allow_html=True)
 
@@ -495,21 +464,15 @@ if "selected_topic" not in st.session_state:
 col_left, col_center, col_right = st.columns([1, 2, 1])
 with col_center:
     if st.session_state.topics_data is None:
-        model_label = "DeepSeek V4" if "DeepSeek" in model_choice else "Gemma 4 E4b"
+        model_label = "Gemini 2.5 Flash"
         if st.button(f"🚀 AI 주제 분석 시작 ({model_label})", use_container_width=True):
             with st.spinner(f"{model_label}가 기출문제 + 웹 트렌드를 종합 분석하고 있습니다..."):
                 try:
                     data = call_llm_for_topics(combined_text, web_trends_text, model_choice)
                     st.session_state.topics_data = data
                     st.rerun()
-                except ConnectionError:
-                    st.error(f"🔌 로컬 LLM 서버({LOCAL_LLM_BASE_URL})에 연결할 수 없습니다.\nLM Studio가 켜져 있는지 확인해 주세요.")
                 except Exception as e:
-                    error_msg = str(e)
-                    if "Connection" in error_msg or "refused" in error_msg or "connect" in error_msg.lower():
-                        st.error(f"🔌 로컬 LLM 서버({LOCAL_LLM_BASE_URL})가 켜져 있는지 확인해 주세요.\n\n(상세 오류: {e})")
-                    else:
-                        st.error(f"API 호출 중 오류가 발생했습니다: {e}")
+                    st.error(f"API 호출 중 오류가 발생했습니다: {e}")
         st.stop()
 
 # ─── 주제 후보 표시 ───
@@ -566,7 +529,7 @@ st.markdown('<hr class="divider">', unsafe_allow_html=True)
 
 # ─── 문체 튜닝 AI 선택 ───
 st.markdown("### 🎨 문체 튜닝 AI 모델 선택 (최대 3개)")
-st.caption("초안은 DeepSeek V4가 작성하고, 아래에서 선택한 AI가 문체를 다듬습니다.")
+st.caption("초안은 Gemini 2.5 Flash가 작성하고, 아래에서 선택한 AI가 문체를 다듬습니다.")
 
 tuning_cols = st.columns(len(TUNING_MODELS))
 selected_models = []
@@ -578,8 +541,8 @@ for idx, (name, info) in enumerate(TUNING_MODELS.items()):
         if st.checkbox(f"{info['icon']} {name} {key_status}", disabled=disabled, key=f"tune_{name}"):
             selected_models.append(name)
             
-        if info["env_key"] == "NVIDIA_API_KEY" and not has_key:
-            st.caption("NVIDIA 무료 API 키가 필요합니다.")
+        if info["env_key"] == "GEMINI_API_KEY" and not has_key:
+            st.caption("GEMINI_API_KEY가 필요합니다.")
 
 if len(selected_models) > 3:
     st.warning("⚠️ 최대 3개까지만 선택할 수 있습니다. 처음 3개만 사용됩니다.")

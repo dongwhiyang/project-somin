@@ -1,10 +1,17 @@
 """
 프로젝트 소민 — 5단계 에이전틱 블로그 파이프라인
-1) 주제 선정 (DeepSeek/Gemma) — app.py에서 처리
-2) 공공 API 수집 + DeepSeek 초안
+1) 주제 선정 (Gemini) — app.py에서 처리
+2) 공공 API 수집 + Gemini 초안
 3) Gemini 기술적 비판
-4) DeepSeek 재수정 (결자해지)
-5) LiteLLM 문체 튜닝 + SEO + 이미지 가이드
+4) Gemini 재수정 (결자해지)
+5) Gemini 문체 튜닝 + SEO + 이미지 생성
+
+모든 LLM 호출은 GEMINI_API_KEY 하나로 Gemini 모델을 사용합니다.
+  - 텍스트(주제·초안·비판·수정·SEO): LiteLLM 경유 `gemini/gemini-2.5-flash`
+  - 삽화 생성: Gemini API REST `gemini-2.5-flash-image`
+
+(함수명에 남아 있는 deepseek / qwen / mistral / nvidia / llama 는
+ 기존 호출부와의 호환을 위해 유지한 이름이며, 실제 호출은 모두 Gemini입니다.)
 """
 import os
 import re
@@ -14,7 +21,6 @@ import time
 import base64
 import requests
 from litellm import completion
-from openai import OpenAI
 from docx import Document
 from docx.shared import Pt
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -22,44 +28,28 @@ from dotenv import load_dotenv
 
 load_dotenv(override=True)
 
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_TEXT_MODEL = "gemini/gemini-2.5-flash"   # LiteLLM 경유 텍스트 LLM
+GEMINI_IMAGE_MODEL = "gemini-2.5-flash-image"   # Gemini API REST 삽화 생성
 KCSC_API_KEY = os.getenv("KCSC_API_KEY", "")
 LAW_API_KEY = os.getenv("LAW_API_KEY", "")
 DATA_GO_KR_API_KEY = os.getenv("DATA_GO_KR_API_KEY", "")
 
 # ─────────────────────────────────────────────
-# LiteLLM 모델 매핑
+# LiteLLM 모델 매핑 (모두 Gemini — GEMINI_API_KEY 하나로 호출)
 # ─────────────────────────────────────────────
 TUNING_MODELS = {
-    "Claude 3.5 Sonnet": {
-        "model": "anthropic/claude-3-5-sonnet-latest",
-        "env_key": "ANTHROPIC_API_KEY",
-        "icon": "🟣",
-        "color": "#c084fc",
-    },
     "Gemini 2.5 Flash": {
         "model": "gemini/gemini-2.5-flash",
         "env_key": "GEMINI_API_KEY",
         "icon": "⚡",
         "color": "#eab308",
     },
-    "GPT-4o": {
-        "model": "gpt-4o",
-        "env_key": "OPENAI_API_KEY",
-        "icon": "🟢",
-        "color": "#4ade80",
-    },
-    "Grok 2": {
-        "model": "xai/grok-2",
-        "env_key": "XAI_API_KEY",
-        "icon": "🟠",
-        "color": "#fb923c",
-    },
-    "Llama 3.1 (NVIDIA)": {
-        "model": "openai/meta/llama-3.1-70b-instruct",
-        "env_key": "NVIDIA_API_KEY",
-        "icon": "🟢",
-        "color": "#76b900",
+    "Gemini 2.5 Pro": {
+        "model": "gemini/gemini-2.5-pro",
+        "env_key": "GEMINI_API_KEY",
+        "icon": "💎",
+        "color": "#4285f4",
     },
 }
 
@@ -67,6 +57,25 @@ TUNING_MODELS = {
 def check_api_key(env_key: str) -> bool:
     val = os.getenv(env_key, "")
     return bool(val and len(val) > 5)
+
+
+def _gemini_api_key() -> str:
+    """GEMINI_API_KEY(또는 GOOGLE_API_KEY) 값을 반환합니다."""
+    return (GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "") or os.getenv("GOOGLE_API_KEY", "")).strip()
+
+
+def _gemini_chat(messages: list, temperature: float = 0.7, max_tokens: int = 8192) -> str:
+    """LiteLLM을 통해 Gemini(gemini-2.5-flash)로 채팅을 호출하고 응답 텍스트를 반환합니다."""
+    if not _gemini_api_key():
+        raise RuntimeError("GEMINI_API_KEY가 설정되지 않았습니다.")
+    response = completion(
+        model=GEMINI_TEXT_MODEL,
+        messages=messages,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        api_key=_gemini_api_key(),
+    )
+    return (response.choices[0].message.content or "").strip()
 
 
 # ═════════════════════════════════════════════
@@ -169,23 +178,17 @@ def collect_gov_data(topic: str) -> tuple[str, int]:
 
 
 # ═════════════════════════════════════════════
-#  2단계: DeepSeek V4 초안 작성
+#  2단계: Gemini 초안 작성
 # ═════════════════════════════════════════════
-def _deepseek_client():
-    return OpenAI(api_key=DEEPSEEK_API_KEY, base_url="https://api.deepseek.com")
-
-
 def analyze_competitors_with_deepseek(topic: str, competitor_texts: list[str]) -> str:
-    """스크래핑한 경쟁 블로그 본문들을 분석하여 장점과 보완점(단점)을 추출합니다."""
+    """스크래핑한 경쟁 블로그 본문들을 분석하여 장점과 보완점(단점)을 추출합니다. (Gemini)"""
     if not competitor_texts:
         return ""
         
-    client = _deepseek_client()
     combined_text = "\n\n---\n\n".join(competitor_texts)
     
-    response = client.chat.completions.create(
-        model="deepseek-v4-flash",
-        messages=[
+    return _gemini_chat(
+        [
             {"role": "system", "content": """Role: 너는 최고의 SEO 및 블로그 마케팅 전문가야.
 Goal: 주어진 상위 노출 경쟁 블로그 글들을 분석하여, 우리가 작성할 새로운 글이 이들을 압도할 수 있도록 벤치마킹 전략(장점 흡수, 단점 보완)을 3~4줄로 요약해 줘.
 작성 규칙:
@@ -195,9 +198,8 @@ Goal: 주어진 상위 노출 경쟁 블로그 글들을 분석하여, 우리가
             {"role": "user", "content": f"주제: {topic}\n\n【경쟁 블로그 본문 샘플】\n{combined_text}\n\n위 내용들을 바탕으로 벤치마킹 분석을 작성해 주세요."},
         ],
         temperature=0.6,
-        max_tokens=1500,
+        max_tokens=3000,
     )
-    return response.choices[0].message.content.strip()
     
 def auto_pick_topic(topics_data: dict) -> str:
     """제안된 6개의 주제 중 가장 흥미롭고 조회수가 잘 나올 법한 주제를 AI가 하나 고릅니다."""
@@ -209,16 +211,14 @@ def auto_pick_topic(topics_data: dict) -> str:
     
     topics_list_str = "\n".join([f"- {t}" for t in all_topics])
     
-    client = _deepseek_client()
-    response = client.chat.completions.create(
-        model="deepseek-v4-flash",
-        messages=[
+    picked = _gemini_chat(
+        [
             {"role": "system", "content": "너는 20년 경력의 베테랑 토목공학 기술자이자 파워 블로거야. 아래 제안된 6개의 블로그 주제 후보 중, 현재 건설 트렌드와 독자들의 관심도를 고려했을 때 가장 '조회수가 높고 유익할 것 같은' 주제를 딱 하나만 골라줘. 반드시 주제 명칭만 그대로 응답해."},
             {"role": "user", "content": f"주제 후보 목록:\n{topics_list_str}"},
         ],
         temperature=0.7,
+        max_tokens=2048,
     )
-    picked = response.choices[0].message.content.strip()
     # 만약 AI가 서술형으로 답변했을 경우를 대비해 목록에 있는지 확인
     for t in all_topics:
         if t in picked:
@@ -227,13 +227,11 @@ def auto_pick_topic(topics_data: dict) -> str:
 
 
 def generate_draft(topic: str, anchor_text: str, gov_data: str = "", competitor_analysis: str = "") -> str:
-    client = _deepseek_client()
     gov_section = f"\n\n【3. 정부 공공 데이터】\n{gov_data}" if gov_data else ""
     comp_section = f"\n\n【4. 경쟁 블로그 분석 및 벤치마킹 전략】\n{competitor_analysis}" if competitor_analysis else ""
     
-    response = client.chat.completions.create(
-        model="deepseek-v4-flash",
-        messages=[
+    return _gemini_chat(
+        [
             {"role": "system", "content": """Role: 너는 스타 칼럼니스트야.
 Goal: 선택된 주제와 API 데이터, 그리고 경쟁사 분석 데이터를 바탕으로 상위 노출을 싹쓸이할 전문적인 기술 칼럼 초안을 작성해 줘.
 
@@ -250,21 +248,17 @@ Goal: 선택된 주제와 API 데이터, 그리고 경쟁사 분석 데이터를
             {"role": "user", "content": f"블로그 주제: {topic}\n\n【1. 기출문제 데이터】\n{anchor_text[:8000]}{gov_section}{comp_section}\n\n위 데이터를 종합 참고하여 블로그 포스팅 초안을 작성해 주세요."},
         ],
         temperature=0.7,
-        max_tokens=4000,
+        max_tokens=8192,
     )
-    return response.choices[0].message.content.strip()
 
 
 # ═════════════════════════════════════════════
-#  3단계: Qwen 기술적 비판
+#  3단계: Gemini 기술적 비판
 # ═════════════════════════════════════════════
 def critique_with_qwen(draft: str, topic: str) -> str:
-    """NVIDIA Qwen 모델이 편집장으로서 초안을 기술적으로 비판합니다."""
-    kwargs = {
-        "model": "openai/meta/llama-3.1-70b-instruct",  # Qwen 72B 대체 (NVIDIA API에서 사용 가능)
-        "api_base": "https://integrate.api.nvidia.com/v1",
-        "api_key": os.getenv("NVIDIA_API_KEY", ""),
-        "messages": [
+    """Gemini가 편집장으로서 초안을 기술적으로 비판합니다. (함수명은 호환을 위해 유지)"""
+    return _gemini_chat(
+        [
             {"role": "system", "content": """Role: 너는 10년 차 전문 블로거이자 대학교수, 국토부 전문 자문위원이야.
 Goal: 초안의 기술적 논리와 가독성을 매섭게 비판해. 그리고 글의 이해를 돕기 위해 시각 자료가 필요한 곳을 1~3군데 선정해. 각 위치마다 [IMAGE_PROMPT: 여기에 영어로 이미지 생성용 프롬프트 작성] 형태로 정확히 어떤 사진/그림이 들어가야 할지 아이디어를 제시해 줘. 너무 많은 사진은 지양해.
 
@@ -297,19 +291,16 @@ Goal: 초안의 기술적 논리와 가독성을 매섭게 비판해. 그리고 
 1. 해당 문제에 대한 구체적 수정 방향"""},
             {"role": "user", "content": f"블로그 주제: {topic}\n\n아래 초안을 비판해 주세요:\n\n{draft}"},
         ],
-        "temperature": 0.4,
-        "max_tokens": 3000,
-    }
-    response = completion(**kwargs)
-    return response.choices[0].message.content.strip()
+        temperature=0.4,
+        max_tokens=8192,
+    )
 
 
 # ═════════════════════════════════════════════
-#  3단계: DeepSeek 재수정 (통합 비판 수용)
+#  3단계: Gemini 재수정 (통합 비판 수용)
 # ═════════════════════════════════════════════
 def revise_with_deepseek(draft: str, critique: str, topic: str, image_paths: list = None) -> str:
-    """통합 비판을 반영하여 DeepSeek가 블로그 형식의 최종본을 작성합니다."""
-    client = _deepseek_client()
+    """통합 비판을 반영하여 Gemini가 블로그 형식의 최종본을 작성합니다. (함수명은 호환을 위해 유지)"""
     
     img_info = ""
     if image_paths:
@@ -320,9 +311,8 @@ def revise_with_deepseek(draft: str, critique: str, topic: str, image_paths: lis
     else:
         img_info = "\n\n(참고: 현재 사용 가능한 이미지 파일이 없습니다.)"
 
-    response = client.chat.completions.create(
-        model="deepseek-v4-flash",
-        messages=[
+    final_text = _gemini_chat(
+        [
             {"role": "system", "content": """Role: 너는 스타 IT/기술 블로거이자 전문 에디터야.
 Goal: 제공된 초안과 비판 내용을 바탕으로 완성형 블로그 포스팅을 작성해 줘.
 
@@ -335,9 +325,8 @@ Goal: 제공된 초안과 비판 내용을 바탕으로 완성형 블로그 포�
             {"role": "user", "content": f"주제: {topic}\n\n【원본 초안】\n{draft}\n\n【통합 비판 가이드】\n{critique}{img_info}\n\n위 내용을 바탕으로 블로그 글을 작성해 주세요."},
         ],
         temperature=0.6,
-        max_tokens=4000,
+        max_tokens=8192,
     )
-    final_text = response.choices[0].message.content.strip()
     
     # 이미지 호스팅 업로드 헬퍼
     def upload_to_freeimage(img_path):
@@ -381,15 +370,12 @@ Goal: 제공된 초안과 비판 내용을 바탕으로 완성형 블로그 포�
 
 
 # ═════════════════════════════════════════════
-#  4-B단계: Mistral Small 가독성/구조 비판
+#  4-B단계: Gemini 가독성/구조 비판
 # ═════════════════════════════════════════════
 def critique_with_mistral_small(draft: str, topic: str) -> str:
-    """NVIDIA Mistral Small이 편집장으로서 초안의 가독성과 문체를 비판합니다."""
-    kwargs = {
-        "model": "openai/mistralai/mixtral-8x22b-instruct-v0.1", # Mistral Small 대체 (NVIDIA API)
-        "api_base": "https://integrate.api.nvidia.com/v1",
-        "api_key": os.getenv("NVIDIA_API_KEY", ""),
-        "messages": [
+    """Gemini가 편집장으로서 초안의 가독성과 문체를 비판합니다. (함수명은 호환을 위해 유지)"""
+    return _gemini_chat(
+        [
             {"role": "system", "content": """Role: 너는 10년 차 전문 블로거이자 대학교수, 국토부 전문 자문위원이야.
 Goal: 초안의 기술적 논리와 가독성을 매섭게 비판해. 그리고 글의 이해를 돕기 위해 시각 자료가 필요한 곳을 1~3군데 선정해. 각 위치마다 [IMAGE_PROMPT: 여기에 영어로 이미지 생성용 프롬프트 작성] 형태로 정확히 어떤 사진/그림이 들어가야 할지 아이디어를 제시해 줘. 너무 많은 사진은 지양해.
 반드시 한국어로만 응답하세요(이미지 프롬프트 제외).
@@ -417,117 +403,82 @@ Goal: 초안의 기술적 논리와 가독성을 매섭게 비판해. 그리고 
 1. ..."""},
             {"role": "user", "content": f"블로그 주제: {topic}\n\n아래 초안을 비판해 주세요:\n\n{draft}"},
         ],
-        "temperature": 0.4,
-        "max_tokens": 3000,
-    }
-    response = completion(**kwargs)
-    return response.choices[0].message.content.strip()
+        temperature=0.4,
+        max_tokens=8192,
+    )
 
 # ═════════════════════════════════════════════
-#  신규: 이미지 생성 로직 (NVIDIA SDXL)
+#  이미지 생성: Gemini 2.5 Flash Image (GEMINI_API_KEY)
+#  (호환을 위해 함수명 generate_image_from_nvidia 는 유지)
 # ═════════════════════════════════════════════
 def generate_image_from_nvidia(prompt: str, idx: int) -> str:
-    """NVIDIA SDXL API를 사용하여 이미지를 생성합니다."""
-    # 텍스트 발생을 억제하기 위한 강한 네거티브 프롬프트 성격의 접미사 추가
-    strict_prompt = f"{prompt}, strictly no text, no letters, no words, no symbols, no signs, no labels, photorealistic, clean composition"
-    
-    api_key = os.getenv("NVIDIA_API_KEY", "")
+    """Google Gemini API `gemini-2.5-flash-image` 로 삽화를 생성합니다 (GEMINI_API_KEY).
+    실패해도 예외를 던지지 않고 빈 문자열을 반환해 파이프라인은 이미지 없이 계속 진행합니다.
+    """
+    strict_prompt = (
+        f"{prompt}, strictly no text, no letters, no words, no symbols, "
+        "no signs, no labels, photorealistic, clean composition"
+    )
+
+    api_key = _gemini_api_key()
     if not api_key:
+        print("Gemini image: GEMINI_API_KEY 없음")
         return ""
-        
-    # 시도할 엔드포인트와 모델 리스트 (Flux 시리즈)
-    endpoints = [
-        {
-            "url": "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-schnell",
-            "payload": {
-                "prompt": prompt,
-                "width": 1024,
-                "height": 1024,
-                "seed": 0,
-                "steps": 4
-            }
-        },
-        {
-            "url": "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.2-klein-4b",
-            "payload": {
-                "prompt": prompt,
-                "width": 1024,
-                "height": 1024,
-                "seed": 0,
-                "steps": 4
-            }
-        }
-    ]
-    
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Accept": "application/json",
+
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_IMAGE_MODEL}:generateContent"
+    )
+    payload = {
+        "contents": [{"parts": [{"text": strict_prompt}]}],
+        "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
     }
-    
-    for ep in endpoints:
-        try:
-            print(f"Attempting image generation with {ep['url']} (Model: {ep.get('payload', {}).get('model', 'N/A')})...")
-            response = requests.post(ep["url"], headers=headers, json=ep["payload"], timeout=40)
-            print(f"Response status: {response.status_code}")
-            if response.status_code == 200:
-                data = response.json()
-                # 엔드포인트마다 응답 구조가 다를 수 있음
-                b64_data = ""
-                if "data" in data and isinstance(data["data"], list):
-                    b64_data = data["data"][0].get("b64_json", data["data"][0].get("url", ""))
-                elif "artifacts" in data: # Stable Diffusion Native API 스타일
-                    b64_data = data["artifacts"][0].get("base64", "")
-                elif "image" in data:
-                    b64_data = data["image"]
-                
-                if b64_data:
-                    # b64_data가 URL인 경우 처리 (드물지만)
-                    if b64_data.startswith("http"):
-                        img_resp = requests.get(b64_data)
-                        img_content = img_resp.content
-                    else:
-                        img_content = base64.b64decode(b64_data)
-                        
-                    os.makedirs("images", exist_ok=True)
-                    filename = f"images/generated_{int(time.time())}_{idx}.png"
-                    with open(filename, "wb") as f:
-                        f.write(img_content)
-                    print(f"Successfully saved image: {filename}")
-                    return filename
-                else:
-                    print(f"No image data found in 200 response: {data}")
-            else:
-                print(f"Error response from {ep['url']}: {response.text[:200]}")
-        except Exception as e:
-            print(f"Image generation failed for {ep['url']}: {e}")
-            continue
-            
-    return ""
+    try:
+        response = requests.post(url, params={"key": api_key}, json=payload, timeout=120)
+        if response.status_code != 200:
+            print(f"Gemini image HTTP {response.status_code}: {response.text[:400]}")
+            return ""
+        data = response.json()
+        candidates = data.get("candidates") or []
+        if not candidates:
+            print(f"Gemini image: candidates 없음 — {str(data)[:400]}")
+            return ""
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        for part in parts:
+            inline = part.get("inlineData") or part.get("inline_data")
+            if not inline:
+                continue
+            raw_b64 = inline.get("data") or ""
+            if not raw_b64:
+                continue
+            mime = (inline.get("mimeType") or inline.get("mime_type") or "image/png").lower()
+            ext = ".jpg" if "jpeg" in mime or "jpg" in mime else ".png"
+            os.makedirs("images", exist_ok=True)
+            filename = f"images/generated_{int(time.time())}_{idx}{ext}"
+            with open(filename, "wb") as f:
+                f.write(base64.b64decode(raw_b64))
+            print(f"Successfully saved image (Gemini): {filename}")
+            return filename
+        print("Gemini image: 응답에 이미지 바이너리 없음")
+        return ""
+    except Exception as e:
+        print(f"Gemini image generation failed: {e}")
+        return ""
+
 
 # ═════════════════════════════════════════════
-#  4단계: Mistral AI 문체 튜닝
+#  4단계: Gemini 문체 튜닝
 # ═════════════════════════════════════════════
 def tune_with_mistral(draft: str, topic: str) -> str:
-    """NVIDIA Mistral AI를 활용하여 최종 문체 튜닝을 수행합니다."""
-    kwargs = {
-        "model": "openai/mistralai/mistral-large-2407", # Use mistral-large-2407 mapped in NVIDIA API
-        "api_base": "https://integrate.api.nvidia.com/v1",
-        "api_key": os.getenv("NVIDIA_API_KEY", ""),
-        "messages": [
+    """Gemini를 활용하여 최종 문체 튜닝을 수행합니다. (함수명은 호환을 위해 유지)"""
+    return _gemini_chat(
+        [
             {"role": "system", "content": "Role: 너는 20년 경력의 베테랑 토목공학 기술자이자 파워 블로거야. Task: 아래의 초안을 바탕으로, 전문 용어의 정확성은 유지하되 독자들이 읽기 편하도록 '경어체(~해요, ~입니다)'를 섞어 매끄럽게 다듬어줘. Constraint: 문장은 너무 길지 않게 끊어서 작성하고, 기술적인 신뢰감이 느껴지는 문체를 사용해줘."},
             {"role": "user", "content": f"블로그 주제: {topic}\n\n아래 초안을 매끄러운 경어체로 다듬어줘:\n\n{draft}"},
         ],
-        "temperature": 0.4,
-        "max_tokens": 4000,
-    }
-    try:
-        response = completion(**kwargs)
-        return response.choices[0].message.content.strip()
-    except Exception as e:
-        # Fallback to mixtral if mistral-large-2407 is not available
-        kwargs["model"] = "openai/mistralai/mixtral-8x22b-instruct-v0.1"
-        response = completion(**kwargs)
-        return response.choices[0].message.content.strip()
+        temperature=0.4,
+        max_tokens=8192,
+    )
 
 
 
@@ -536,10 +487,8 @@ def tune_with_mistral(draft: str, topic: str) -> str:
 # ═════════════════════════════════════════════
 def generate_seo_metadata(topic: str, final_text: str) -> dict:
     """SEO 태그 5개, 메타 설명, 이미지 Alt Text 3개를 생성합니다."""
-    client = _deepseek_client()
-    response = client.chat.completions.create(
-        model="deepseek-v4-flash",
-        messages=[
+    raw = _gemini_chat(
+        [
             {"role": "system", "content": """블로그 SEO 전문가입니다. 반드시 아래 JSON 형식으로만 응답하세요.
 
 {
@@ -550,9 +499,8 @@ def generate_seo_metadata(topic: str, final_text: str) -> dict:
             {"role": "user", "content": f"주제: {topic}\n\n본문 요약:\n{final_text[:2000]}\n\n네이버/구글 검색 최적화 태그 5개, 메타 설명문(150자), 이미지 Alt Text 3개를 JSON으로 생성하세요."},
         ],
         temperature=0.5,
-        max_tokens=800,
+        max_tokens=2048,
     )
-    raw = response.choices[0].message.content.strip()
     
     # 1. 마크다운 코드 블록 및 불필요한 텍스트 제거
     raw = re.sub(r'```(?:json)?', '', raw)
@@ -589,6 +537,7 @@ def tune_with_model(text: str, topic: str, model_key: str) -> str:
     info = TUNING_MODELS[model_key]
     kwargs = {
         "model": info["model"],
+        "api_key": _gemini_api_key(),
         "messages": [
             {"role": "system", "content": """전문 에디터입니다. 블로그 최종본의 문체를 윤문하세요.
 1. 기술적 정확성 유지, 더 매력적이고 읽기 쉬운 문체로.
@@ -599,16 +548,11 @@ def tune_with_model(text: str, topic: str, model_key: str) -> str:
             {"role": "user", "content": f"주제: {topic}\n\n아래 최종본을 윤문하세요:\n\n{text}"},
         ],
         "temperature": 0.7,
-        "max_tokens": 4000,
+        "max_tokens": 8192,
     }
     
-    # NVIDIA API 특수 처리 (OpenAI 호환 방식)
-    if info["env_key"] == "NVIDIA_API_KEY":
-        kwargs["api_base"] = "https://integrate.api.nvidia.com/v1"
-        kwargs["api_key"] = os.getenv("NVIDIA_API_KEY", "")
-        
     response = completion(**kwargs)
-    return response.choices[0].message.content.strip()
+    return (response.choices[0].message.content or "").strip()
 
 
 # ═════════════════════════════════════════════
@@ -625,17 +569,17 @@ def create_docx(topic, draft, critique, revised, tuned_results, seo_data) -> byt
     doc.add_paragraph("")
 
     # 2단계: 초안
-    doc.add_heading("━━ 2단계: 초안 (DeepSeek V4) ━━", level=1)
+    doc.add_heading("━━ 2단계: 초안 (Gemini 2.5 Flash) ━━", level=1)
     doc.add_paragraph(draft)
     doc.add_page_break()
 
     # 3단계: 비판
-    doc.add_heading("━━ 3단계: 기술적 비판 (Gemini 1.5 Pro) ━━", level=1)
+    doc.add_heading("━━ 3단계: 기술적 비판 (Gemini 2.5 Flash) ━━", level=1)
     doc.add_paragraph(critique)
     doc.add_page_break()
 
     # 4단계: 최종 수정본
-    doc.add_heading("━━ 4단계: 최종 수정본 (DeepSeek V4) ━━", level=1)
+    doc.add_heading("━━ 4단계: 최종 수정본 (Gemini 2.5 Flash) ━━", level=1)
     doc.add_paragraph(revised)
     doc.add_page_break()
 
@@ -661,10 +605,9 @@ def create_docx(topic, draft, critique, revised, tuned_results, seo_data) -> byt
 
 def call_llama_for_topics(anchor_text: str, news_text: str) -> dict:
     """
-    NVIDIA Llama 3 70B 모델로 수험 4개 + 실무 2개, 총 6개 주제 생성.
+    Gemini 2.5 Flash 모델로 수험 4개 + 실무 2개, 총 6개 주제 생성.
     반환: {"exam": ["주제1",...], "field": ["주제5","주제6"]}
     """
-    from litellm import completion
     import os, json, re
 
     system_prompt = """Role: 너는 10년 차 건설 전문 파워블로거이자, 현직 토목 전문 공무원이야.
@@ -693,21 +636,15 @@ Goal: 제공된 기출문제와 뉴스 데이터를 분석해서, 실무자들�
 
     user_prompt = f"""【기출문제 데이터】\n{anchor_text[:6000]}\n\n【최신 실무 뉴스 헤드라인】\n{news_text[:2000]}\n\n위 데이터를 종합해서 수험 주제 4개 + 실무 주제 2개를 JSON으로 응답하세요."""
 
-    kwargs = {
-        "model": "openai/meta/llama-3.1-70b-instruct",
-        "api_base": "https://integrate.api.nvidia.com/v1",
-        "api_key": os.getenv("NVIDIA_API_KEY", ""),
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "temperature": 0.8,
-        "max_tokens": 1500,
-    }
-
     try:
-        response = completion(**kwargs)
-        raw = response.choices[0].message.content.strip()
+        raw = _gemini_chat(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.8,
+            max_tokens=4096,
+        )
         
         # JSON 추출 (코드블록 제거)
         match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.DOTALL)
@@ -727,3 +664,12 @@ Goal: 제공된 기출문제와 뉴스 데이터를 분석해서, 실무자들�
     if "exam" not in parsed: parsed["exam"] = []
     if "field" not in parsed: parsed["field"] = []
     return parsed
+
+
+# ═════════════════════════════════════════════
+#  과거 UI 조각(app_top.py / app_bottom.py) 호환용 별칭 — 전부 Gemini 호출
+# ═════════════════════════════════════════════
+critique_with_gemini = critique_with_qwen
+critique_with_llama = critique_with_mistral_small
+revise_draft = revise_with_deepseek
+revise_with_llama = revise_with_deepseek

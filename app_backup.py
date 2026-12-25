@@ -7,7 +7,6 @@ import streamlit as st
 import requests
 from pathlib import Path
 from bs4 import BeautifulSoup
-from openai import OpenAI
 from dotenv import load_dotenv
 from scraper import scrape_all_keywords, format_news_for_prompt, scrape_competitor_blogs
 from pipeline import (
@@ -53,7 +52,7 @@ def save_automation_status(status):
                                             except: pass
 
         load_dotenv(override=True)
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
 st.set_page_config(
         page_title="Project Somin V2.2",
@@ -210,7 +209,7 @@ with st.container():
         c1, c2 = st.columns([1.2, 1])
     with c1:
                 st.markdown('<div class="section-title section-exam">[Step 1] Topic Selection</div>', unsafe_allow_html=True)
-        if st.button("Generate Topics (Llama-3.3-70B)"):
+        if st.button("Generate Topics (Gemini 2.5 Flash)"):
                         with st.spinner("Generating..."):
                                             st.session_state.topics_data = call_llama_for_topics(combined_text, news_text)
                                             st.session_state.phase = 1
@@ -261,7 +260,7 @@ if st.session_state.selected_topic:
             status.update(label="Critiquing...")
             q_crit = critique_with_qwen(draft)
             m_crit = critique_with_mistral_small(draft)
-            combined_crit = f"Qwen: {q_crit}\nMistral: {m_crit}"
+            combined_crit = f"Gemini1: {q_crit}\nGemini2: {m_crit}"
             st.session_state.combined_critique = combined_crit
 
             status.update(label="Revising...")

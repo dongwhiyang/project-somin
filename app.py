@@ -7,7 +7,6 @@ import streamlit as st
 import requests
 from pathlib import Path
 from bs4 import BeautifulSoup
-from openai import OpenAI
 from dotenv import load_dotenv
 from scraper import scrape_all_keywords, format_news_for_prompt, scrape_competitor_blogs
 from pipeline import (
@@ -57,10 +56,7 @@ def save_automation_status(status):
 # 환경변수 로드
 # ─────────────────────────────────────────────
 load_dotenv(override=True)
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 
-LOCAL_LLM_BASE_URL  = "http://localhost:1234/v1"
-LOCAL_LLM_MODEL_NAME = "google/gemma-4-e4b"
 
 # ─────────────────────────────────────────────
 # 페이지 설정
@@ -299,7 +295,7 @@ if st.session_state.phase == 0:
         col_l, col_c1, col_c2, col_r = st.columns([0.5, 2, 2, 0.5])
         with col_c1:
             if st.button("🧠 AI 주제 분석 시작", use_container_width=True, disabled=st.session_state.auto_pilot):
-                with st.spinner(f"NVIDIA Llama 3 70B가 기출문제 + 실무 뉴스를 분석 중..."):
+                with st.spinner(f"Gemini 2.5 Flash가 기출문제 + 실무 뉴스를 분석 중..."):
                     try:
                         data = call_llama_for_topics(combined_text, news_text)
                         st.session_state.topics_data = data
@@ -442,8 +438,8 @@ if st.session_state.phase == 1:
             comp_analysis = ""
             st.warning(f"경쟁 블로그 분석 실패 (진행은 계속됩니다): {e}")
 
-        # ── 2단계: DeepSeek V4 초안 ──
-        st.write("📝 [1/5] DeepSeek V4 기술 초안 작성 중...")
+        # ── 2단계: Gemini 초안 ──
+        st.write("📝 [1/5] Gemini 2.5 Flash 기술 초안 작성 중...")
         try:
             draft = generate_draft(topic_only, combined_text, gov_data_text, comp_analysis)
             st.session_state.draft_text = draft
@@ -452,28 +448,28 @@ if st.session_state.phase == 1:
             st.error(f"초안 작성 오류: {e}")
             st.stop()
 
-        # ── 3단계: Qwen + Mistral Small 병렬 비판 ──
-        st.write("🔍 [2/5] Qwen & Mistral Small 교차 비판 중 (병렬)...")
+        # ── 3단계: Gemini 병렬 비판 ──
+        st.write("🔍 [2/5] Gemini 교차 비판 중 (병렬)...")
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
             fut_q = executor.submit(critique_with_qwen, draft, topic_only)
             fut_m = executor.submit(critique_with_mistral_small, draft, topic_only)
             try:
                 critique_q = fut_q.result()
             except Exception as e:
-                critique_q = f"[Qwen 비판 실패] {e}"
+                critique_q = f"[Gemini 비판1 실패] {e}"
             try:
                 critique_m = fut_m.result()
             except Exception as e:
-                critique_m = f"[Mistral Small 비판 실패] {e}"
+                critique_m = f"[Gemini 비판2 실패] {e}"
 
         combined_crit = (
-            f"【팩트/논리 비판 (Qwen 2.5 72B)】\n{critique_q}"
-            f"\n\n---\n\n【구조/가독성 비판 (Mistral Small)】\n{critique_m}"
+            f"【팩트/논리 비판 (Gemini 2.5 Flash)】\n{critique_q}"
+            f"\n\n---\n\n【구조/가독성 비판 (Gemini 2.5 Flash)】\n{critique_m}"
         )
         st.session_state.combined_critique = combined_crit
 
         # ── 4단계: 이미지 자동 생성 ──
-        st.write("🎨 [3/5] AI가 블로그용 삽화를 생성하는 중 (NVIDIA SDXL)...")
+        st.write("🎨 [3/5] AI가 블로그용 삽화를 생성하는 중 (Gemini 2.5 Flash Image)...")
         image_prompts = re.findall(r'\[IMAGE_PROMPT:\s*(.*?)\]', combined_crit, re.DOTALL)
         image_paths = []
         for idx, prompt in enumerate(image_prompts[:3]):
@@ -483,8 +479,8 @@ if st.session_state.phase == 1:
                     image_paths.append(path)
         st.session_state.image_paths = image_paths
 
-        # ── 5단계: DeepSeek 최종 수정 및 이미지 삽입 ──
-        st.write("🤖 [4/4] DeepSeek V4 최종 블로그 포스팅 작성 중...")
+        # ── 5단계: Gemini 최종 수정 및 이미지 삽입 ──
+        st.write("🤖 [4/4] Gemini 2.5 Flash 최종 블로그 포스팅 작성 중...")
         try:
             final_report = revise_with_deepseek(draft, combined_crit, topic_only, image_paths=image_paths)
             st.session_state.final_report = final_report
@@ -549,13 +545,13 @@ if st.session_state.phase == 2:
 
     # ── 단계별 중간 결과 (접기) ──
     st.markdown('<hr class="divider">', unsafe_allow_html=True)
-    with st.expander("📝 1단계 — DeepSeek 초안 (원본)", expanded=False):
+    with st.expander("📝 1단계 — Gemini 초안 (원본)", expanded=False):
         st.markdown(st.session_state.draft_text or "_초안 없음_")
 
-    with st.expander("🔍 2단계 — Qwen + Mistral Small 교차 비판", expanded=False):
+    with st.expander("🔍 2단계 — Gemini 교차 비판", expanded=False):
         st.markdown(st.session_state.combined_critique or "_비판 데이터 없음_")
 
-    with st.expander("🤖 3단계 — DeepSeek 최종 수정본", expanded=False):
+    with st.expander("🤖 3단계 — Gemini 최종 수정본", expanded=False):
         st.markdown(st.session_state.final_report or "_최종 보고서 없음_")
 
     with st.expander("🎨 4단계 — AI 생성 이미지 목록", expanded=False):

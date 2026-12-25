@@ -130,7 +130,7 @@ def run_pipeline():
     print("[3/6] Cross-critiquing (Parallel)...")
     crit_q = critique_with_qwen(draft, topic_only)
     crit_m = critique_with_mistral_small(draft, topic_only)
-    combined_crit = f"【Qwen】\n{crit_q}\n\n【Mistral】\n{crit_m}"
+    combined_crit = f"【기술/논리 비판 (Gemini)】\n{crit_q}\n\n【가독성/문체 비판 (Gemini)】\n{crit_m}"
 
     # 5. 이미지 생성
     print("[4/6] Generating AI illustrations...")
