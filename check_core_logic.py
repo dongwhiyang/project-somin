@@ -16,8 +16,8 @@ try:
     print("\n[4] Parallel Critique Test...")
     crit_q = critique_with_qwen(draft, topic)
     crit_m = critique_with_mistral_small(draft, topic)
-    print(f"   - Gemini critique1 size: {len(crit_q)} chars")
-    print(f"   - Gemini critique2 size: {len(crit_m)} chars")
+    print(f"   - NVIDIA critique1 size: {len(crit_q)} chars")
+    print(f"   - NVIDIA critique2 size: {len(crit_m)} chars")
     print("\n[OK] Core content generation logic verified!")
 except Exception as e:
     print(f"\n[Fail] Error during generation: {e}")

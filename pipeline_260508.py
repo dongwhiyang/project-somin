@@ -1,17 +1,19 @@
 """
 프로젝트 소민 — 5단계 에이전틱 블로그 파이프라인
-1) 주제 선정 (Gemini) — app.py에서 처리
-2) 공공 API 수집 + Gemini 초안
-3) Gemini 기술적 비판
-4) Gemini 재수정 (결자해지)
-5) Gemini 문체 튜닝 + SEO + 이미지 생성
+1) 주제 선정 (NVIDIA NIM 오픈 모델) — app.py에서 처리
+2) 공공 API 수집 + NVIDIA NIM 초안
+3) NVIDIA NIM 기술적 비판
+4) NVIDIA NIM 재수정 (결자해지)
+5) NVIDIA NIM 문체 튜닝 + SEO + 이미지 생성
 
-모든 LLM 호출은 GEMINI_API_KEY 하나로 Gemini 모델을 사용합니다.
-  - 텍스트(주제·초안·비판·수정·SEO): LiteLLM 경유 `gemini/gemini-2.5-flash`
-  - 삽화 생성: Gemini API REST `gemini-2.5-flash-image`
+모든 LLM/이미지 호출은 NVIDIA_API_KEY 하나로 NVIDIA NIM 오픈 무료 모델을 사용합니다.
+  - 텍스트(주제·초안·비판·수정·SEO): LiteLLM 경유 OpenAI 호환
+    `https://integrate.api.nvidia.com/v1` — NVIDIA_TEXT_MODELS 폴백 체인
+  - 삽화 생성: NVIDIA Visual GenAI NIM REST
+    `https://ai.api.nvidia.com/v1/genai/black-forest-labs/...` (FLUX.2 Klein 등)
 
 (함수명에 남아 있는 deepseek / qwen / mistral / nvidia / llama 는
- 기존 호출부와의 호환을 위해 유지한 이름이며, 실제 호출은 모두 Gemini입니다.)
+ 기존 호출부와의 호환을 위해 유지한 이름이며, 실제 호출은 모두 NVIDIA NIM입니다.)
 """
 import os
 import re
@@ -28,54 +30,144 @@ from dotenv import load_dotenv
 
 load_dotenv(override=True)
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-GEMINI_TEXT_MODEL = "gemini/gemini-2.5-flash"   # LiteLLM 경유 텍스트 LLM
-GEMINI_IMAGE_MODEL = "gemini-2.5-flash-image"   # Gemini API REST 삽화 생성
+NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "")
+NVIDIA_API_BASE = "https://integrate.api.nvidia.com/v1"
 KCSC_API_KEY = os.getenv("KCSC_API_KEY", "")
 LAW_API_KEY = os.getenv("LAW_API_KEY", "")
 DATA_GO_KR_API_KEY = os.getenv("DATA_GO_KR_API_KEY", "")
 
+# NVIDIA NIM 무료(Free Endpoint) 텍스트 모델 — 위에서부터 시도하고 실패(404/410/429/5xx 등)하면
+# 다음 모델로 자동 폴백합니다. (2026-12-25 기준 https://integrate.api.nvidia.com/v1/models 목록)
+NVIDIA_TEXT_MODELS = [
+    "z-ai/glm-5.3-flash",
+    "qwen/qwen4-35b-a3b",
+    "moonshotai/kimi-k3.1-pro",
+    "nvidia/nemotron-3-ultra-550b-a55b",
+    "google/gemma-3-12b-it",
+]
+
+# NVIDIA Visual GenAI NIM 이미지 생성 엔드포인트 — 위에서부터 시도, 실패 시 다음으로 폴백
+NVIDIA_IMAGE_ENDPOINTS = [
+    {
+        "url": "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.2-klein-4b",
+        "payload": {"mode": "Image Generation", "width": 1024, "height": 1024, "seed": 0, "steps": 4},
+        "max_prompt": 9000,
+    },
+    {
+        "url": "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux-3-image-klein",
+        "payload": {"width": 1024, "height": 1024, "steps": 16},
+        "max_prompt": 1900,
+    },
+    {
+        "url": "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-schnell",
+        "payload": {"width": 1024, "height": 1024, "seed": 0, "steps": 4},
+        "max_prompt": 9000,
+    },
+]
+
 # ─────────────────────────────────────────────
-# LiteLLM 모델 매핑 (모두 Gemini — GEMINI_API_KEY 하나로 호출)
+# LiteLLM 모델 매핑 (모두 NVIDIA NIM — NVIDIA_API_KEY 하나로 호출)
 # ─────────────────────────────────────────────
 TUNING_MODELS = {
-    "Gemini 2.5 Flash": {
-        "model": "gemini/gemini-2.5-flash",
-        "env_key": "GEMINI_API_KEY",
-        "icon": "⚡",
-        "color": "#eab308",
+    "GLM 5.3 Flash (NVIDIA)": {
+        "model": "openai/z-ai/glm-5.3-flash",
+        "env_key": "NVIDIA_API_KEY",
+        "icon": "🟩",
+        "color": "#76b900",
     },
-    "Gemini 2.5 Pro": {
-        "model": "gemini/gemini-2.5-pro",
-        "env_key": "GEMINI_API_KEY",
-        "icon": "💎",
-        "color": "#4285f4",
+    "Qwen4 35B (NVIDIA)": {
+        "model": "openai/qwen/qwen4-35b-a3b",
+        "env_key": "NVIDIA_API_KEY",
+        "icon": "🟩",
+        "color": "#76b900",
     },
 }
 
 
+def _nvidia_api_key() -> str:
+    """NVIDIA_API_KEY 값을 반환합니다 (환경변수 우선, Streamlit Secrets 폴백)."""
+    key = (NVIDIA_API_KEY or os.getenv("NVIDIA_API_KEY", "")).strip()
+    if key:
+        return key
+    try:  # Streamlit 앱 런타임이면 st.secrets도 확인
+        import streamlit as st
+        key = str(st.secrets.get("NVIDIA_API_KEY", "") or "").strip()
+    except Exception:
+        key = ""
+    return key
+
+
 def check_api_key(env_key: str) -> bool:
+    if env_key == "NVIDIA_API_KEY":
+        return bool(_nvidia_api_key())
     val = os.getenv(env_key, "")
     return bool(val and len(val) > 5)
 
 
-def _gemini_api_key() -> str:
-    """GEMINI_API_KEY(또는 GOOGLE_API_KEY) 값을 반환합니다."""
-    return (GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "") or os.getenv("GOOGLE_API_KEY", "")).strip()
+# 직전에 성공한 텍스트 모델(다음 호출부터 우선 시도) / 마지막 LLM 오류
+_WORKING_TEXT_MODEL = ""
+LAST_LLM_ERROR = ""
 
 
-def _gemini_chat(messages: list, temperature: float = 0.7, max_tokens: int = 8192) -> str:
-    """LiteLLM을 통해 Gemini(gemini-2.5-flash)로 채팅을 호출하고 응답 텍스트를 반환합니다."""
-    if not _gemini_api_key():
-        raise RuntimeError("GEMINI_API_KEY가 설정되지 않았습니다.")
-    response = completion(
-        model=GEMINI_TEXT_MODEL,
-        messages=messages,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        api_key=_gemini_api_key(),
-    )
-    return (response.choices[0].message.content or "").strip()
+def get_last_llm_error() -> str:
+    return LAST_LLM_ERROR
+
+
+def _clean_llm_text(text: str) -> str:
+    """reasoning 모델이 섞어 내보내는 <think>...</think> 블록을 제거합니다."""
+    if not text:
+        return ""
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
+
+
+def _nvidia_text_models() -> list:
+    """시도 순서: 직전에 성공한 모델 → NVIDIA_TEXT_MODELS 순."""
+    models = list(NVIDIA_TEXT_MODELS)
+    if _WORKING_TEXT_MODEL in models:
+        models.remove(_WORKING_TEXT_MODEL)
+        models.insert(0, _WORKING_TEXT_MODEL)
+    return models
+
+
+def _nvidia_chat(messages: list, temperature: float = 0.7, max_tokens: int = 8192) -> str:
+    """NVIDIA NIM(OpenAI 호환 https://integrate.api.nvidia.com/v1) 무료 모델로 채팅을 호출합니다.
+
+    앞 모델이 404/410(폐기)·429(한도)·5xx·빈 응답 등으로 실패하면 다음 모델로 자동 폴백합니다.
+    모든 모델이 실패하면 시도별 오류를 모아 RuntimeError를 던집니다.
+    """
+    global _WORKING_TEXT_MODEL, LAST_LLM_ERROR
+    api_key = _nvidia_api_key()
+    if not api_key:
+        LAST_LLM_ERROR = "NVIDIA_API_KEY가 설정되지 않았습니다."
+        raise RuntimeError(LAST_LLM_ERROR)
+
+    errors = []
+    for model in _nvidia_text_models():
+        try:
+            response = completion(
+                model=f"openai/{model}",
+                api_base=NVIDIA_API_BASE,
+                api_key=api_key,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=240,
+            )
+            content = _clean_llm_text(response.choices[0].message.content or "")
+            if not content:
+                raise RuntimeError("빈 응답 (reasoning 토큰만 소진되었을 수 있음)")
+            _WORKING_TEXT_MODEL = model
+            LAST_LLM_ERROR = ""
+            return content
+        except Exception as e:
+            err = f"{model} → {type(e).__name__}: {str(e)[:300]}"
+            errors.append(err)
+            print(f"[NVIDIA] 텍스트 호출 실패, 다음 모델 시도 | {err}")
+            low = str(e).lower()
+            if "authenticationerror" in low or re.search(r"\b(401|403)\b", low):
+                break  # 키/권한 문제면 다른 모델도 동일 실패
+    LAST_LLM_ERROR = " | ".join(errors) or "알 수 없는 오류"
+    raise RuntimeError(f"NVIDIA NIM 텍스트 호출 실패 — {LAST_LLM_ERROR}")
 
 
 # ═════════════════════════════════════════════
@@ -178,16 +270,16 @@ def collect_gov_data(topic: str) -> tuple[str, int]:
 
 
 # ═════════════════════════════════════════════
-#  2단계: Gemini 초안 작성
+#  2단계: NVIDIA NIM 초안 작성
 # ═════════════════════════════════════════════
 def analyze_competitors_with_deepseek(topic: str, competitor_texts: list[str]) -> str:
-    """스크래핑한 경쟁 블로그 본문들을 분석하여 장점과 보완점(단점)을 추출합니다. (Gemini)"""
+    """스크래핑한 경쟁 블로그 본문들을 분석하여 장점과 보완점(단점)을 추출합니다. (NVIDIA NIM)"""
     if not competitor_texts:
         return ""
         
     combined_text = "\n\n---\n\n".join(competitor_texts)
     
-    return _gemini_chat(
+    return _nvidia_chat(
         [
             {"role": "system", "content": """Role: 너는 최고의 SEO 및 블로그 마케팅 전문가야.
 Goal: 주어진 상위 노출 경쟁 블로그 글들을 분석하여, 우리가 작성할 새로운 글이 이들을 압도할 수 있도록 벤치마킹 전략(장점 흡수, 단점 보완)을 3~4줄로 요약해 줘.
@@ -211,7 +303,7 @@ def auto_pick_topic(topics_data: dict) -> str:
     
     topics_list_str = "\n".join([f"- {t}" for t in all_topics])
     
-    picked = _gemini_chat(
+    picked = _nvidia_chat(
         [
             {"role": "system", "content": "너는 20년 경력의 베테랑 토목공학 기술자이자 파워 블로거야. 아래 제안된 6개의 블로그 주제 후보 중, 현재 건설 트렌드와 독자들의 관심도를 고려했을 때 가장 '조회수가 높고 유익할 것 같은' 주제를 딱 하나만 골라줘. 반드시 주제 명칭만 그대로 응답해."},
             {"role": "user", "content": f"주제 후보 목록:\n{topics_list_str}"},
@@ -230,7 +322,7 @@ def generate_draft(topic: str, anchor_text: str, gov_data: str = "", competitor_
     gov_section = f"\n\n【3. 정부 공공 데이터】\n{gov_data}" if gov_data else ""
     comp_section = f"\n\n【4. 경쟁 블로그 분석 및 벤치마킹 전략】\n{competitor_analysis}" if competitor_analysis else ""
     
-    return _gemini_chat(
+    return _nvidia_chat(
         [
             {"role": "system", "content": """Role: 너는 스타 칼럼니스트야.
 Goal: 선택된 주제와 API 데이터, 그리고 경쟁사 분석 데이터를 바탕으로 상위 노출을 싹쓸이할 전문적인 기술 칼럼 초안을 작성해 줘.
@@ -253,11 +345,11 @@ Goal: 선택된 주제와 API 데이터, 그리고 경쟁사 분석 데이터를
 
 
 # ═════════════════════════════════════════════
-#  3단계: Gemini 기술적 비판
+#  3단계: NVIDIA NIM 기술적 비판
 # ═════════════════════════════════════════════
 def critique_with_qwen(draft: str, topic: str) -> str:
-    """Gemini가 편집장으로서 초안을 기술적으로 비판합니다. (함수명은 호환을 위해 유지)"""
-    return _gemini_chat(
+    """NVIDIA NIM 편집장이 초안을 기술적으로 비판합니다. (함수명은 호환을 위해 유지)"""
+    return _nvidia_chat(
         [
             {"role": "system", "content": """Role: 너는 10년 차 전문 블로거이자 대학교수, 국토부 전문 자문위원이야.
 Goal: 초안의 기술적 논리와 가독성을 매섭게 비판해. 그리고 글의 이해를 돕기 위해 시각 자료가 필요한 곳을 1~3군데 선정해. 각 위치마다 [IMAGE_PROMPT: 여기에 영어로 이미지 생성용 프롬프트 작성] 형태로 정확히 어떤 사진/그림이 들어가야 할지 아이디어를 제시해 줘. 너무 많은 사진은 지양해.
@@ -297,10 +389,10 @@ Goal: 초안의 기술적 논리와 가독성을 매섭게 비판해. 그리고 
 
 
 # ═════════════════════════════════════════════
-#  3단계: Gemini 재수정 (통합 비판 수용)
+#  3단계: NVIDIA NIM 재수정 (통합 비판 수용)
 # ═════════════════════════════════════════════
 def revise_with_deepseek(draft: str, critique: str, topic: str, image_paths: list = None) -> str:
-    """통합 비판을 반영하여 Gemini가 블로그 형식의 최종본을 작성합니다. (함수명은 호환을 위해 유지)"""
+    """통합 비판을 반영하여 NVIDIA NIM이 블로그 형식의 최종본을 작성합니다. (함수명은 호환을 위해 유지)"""
     
     img_info = ""
     if image_paths:
@@ -311,7 +403,7 @@ def revise_with_deepseek(draft: str, critique: str, topic: str, image_paths: lis
     else:
         img_info = "\n\n(참고: 현재 사용 가능한 이미지 파일이 없습니다.)"
 
-    final_text = _gemini_chat(
+    final_text = _nvidia_chat(
         [
             {"role": "system", "content": """Role: 너는 스타 IT/기술 블로거이자 전문 에디터야.
 Goal: 제공된 초안과 비판 내용을 바탕으로 완성형 블로그 포스팅을 작성해 줘.
@@ -370,11 +462,11 @@ Goal: 제공된 초안과 비판 내용을 바탕으로 완성형 블로그 포�
 
 
 # ═════════════════════════════════════════════
-#  4-B단계: Gemini 가독성/구조 비판
+#  4-B단계: NVIDIA NIM 가독성/구조 비판
 # ═════════════════════════════════════════════
 def critique_with_mistral_small(draft: str, topic: str) -> str:
-    """Gemini가 편집장으로서 초안의 가독성과 문체를 비판합니다. (함수명은 호환을 위해 유지)"""
-    return _gemini_chat(
+    """NVIDIA NIM 편집장이 초안의 가독성과 문체를 비판합니다. (함수명은 호환을 위해 유지)"""
+    return _nvidia_chat(
         [
             {"role": "system", "content": """Role: 너는 10년 차 전문 블로거이자 대학교수, 국토부 전문 자문위원이야.
 Goal: 초안의 기술적 논리와 가독성을 매섭게 비판해. 그리고 글의 이해를 돕기 위해 시각 자료가 필요한 곳을 1~3군데 선정해. 각 위치마다 [IMAGE_PROMPT: 여기에 영어로 이미지 생성용 프롬프트 작성] 형태로 정확히 어떤 사진/그림이 들어가야 할지 아이디어를 제시해 줘. 너무 많은 사진은 지양해.
@@ -408,11 +500,13 @@ Goal: 초안의 기술적 논리와 가독성을 매섭게 비판해. 그리고 
     )
 
 # ═════════════════════════════════════════════
-#  이미지 생성: Gemini 2.5 Flash Image (GEMINI_API_KEY)
+#  이미지 생성: NVIDIA Visual GenAI NIM (FLUX, NVIDIA_API_KEY)
 #  (호환을 위해 함수명 generate_image_from_nvidia 는 유지)
 # ═════════════════════════════════════════════
 def generate_image_from_nvidia(prompt: str, idx: int) -> str:
-    """Google Gemini API `gemini-2.5-flash-image` 로 삽화를 생성합니다 (GEMINI_API_KEY).
+    """NVIDIA NIM FLUX 이미지 API(`ai.api.nvidia.com/v1/genai/black-forest-labs/...`)로 삽화를 생성합니다.
+
+    flux.2-klein-4b → flux-3-image-klein → flux.1-schnell 순으로 시도하고,
     실패해도 예외를 던지지 않고 빈 문자열을 반환해 파이프라인은 이미지 없이 계속 진행합니다.
     """
     strict_prompt = (
@@ -420,58 +514,68 @@ def generate_image_from_nvidia(prompt: str, idx: int) -> str:
         "no signs, no labels, photorealistic, clean composition"
     )
 
-    api_key = _gemini_api_key()
+    api_key = _nvidia_api_key()
     if not api_key:
-        print("Gemini image: GEMINI_API_KEY 없음")
+        print("NVIDIA image: NVIDIA_API_KEY 없음")
         return ""
 
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_IMAGE_MODEL}:generateContent"
-    )
-    payload = {
-        "contents": [{"parts": [{"text": strict_prompt}]}],
-        "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
     }
-    try:
-        response = requests.post(url, params={"key": api_key}, json=payload, timeout=120)
-        if response.status_code != 200:
-            print(f"Gemini image HTTP {response.status_code}: {response.text[:400]}")
-            return ""
-        data = response.json()
-        candidates = data.get("candidates") or []
-        if not candidates:
-            print(f"Gemini image: candidates 없음 — {str(data)[:400]}")
-            return ""
-        parts = (candidates[0].get("content") or {}).get("parts") or []
-        for part in parts:
-            inline = part.get("inlineData") or part.get("inline_data")
-            if not inline:
+
+    for ep in NVIDIA_IMAGE_ENDPOINTS:
+        try:
+            payload = dict(ep["payload"])
+            payload["prompt"] = strict_prompt[: ep.get("max_prompt", 9000)]
+            print(f"[NVIDIA image] 시도: {ep['url']}")
+            response = requests.post(ep["url"], headers=headers, json=payload, timeout=120)
+            print(f"[NVIDIA image] HTTP {response.status_code}")
+            if response.status_code != 200:
+                print(f"NVIDIA image 오류 {response.status_code}: {response.text[:300]}")
                 continue
-            raw_b64 = inline.get("data") or ""
-            if not raw_b64:
+
+            data = response.json()
+            artifacts = data.get("artifacts") or []
+            b64_data = ""
+            if artifacts:
+                finish = artifacts[0].get("finishReason", "")
+                if finish and finish != "SUCCESS":
+                    print(f"NVIDIA image: finishReason={finish}")
+                    continue
+                b64_data = artifacts[0].get("base64", "")
+            if not b64_data and isinstance(data.get("data"), list) and data["data"]:
+                b64_data = data["data"][0].get("b64_json") or data["data"][0].get("url", "")
+            if not b64_data:
+                print(f"NVIDIA image: 응답에 이미지 없음 — {str(data)[:200]}")
                 continue
-            mime = (inline.get("mimeType") or inline.get("mime_type") or "image/png").lower()
-            ext = ".jpg" if "jpeg" in mime or "jpg" in mime else ".png"
+
+            if str(b64_data).startswith("http"):
+                img_content = requests.get(b64_data, timeout=60).content
+            else:
+                img_content = base64.b64decode(b64_data)
+
             os.makedirs("images", exist_ok=True)
-            filename = f"images/generated_{int(time.time())}_{idx}{ext}"
+            filename = f"images/generated_{int(time.time())}_{idx}.jpg"
             with open(filename, "wb") as f:
-                f.write(base64.b64decode(raw_b64))
-            print(f"Successfully saved image (Gemini): {filename}")
+                f.write(img_content)
+            print(f"Successfully saved image (NVIDIA): {filename}")
             return filename
-        print("Gemini image: 응답에 이미지 바이너리 없음")
-        return ""
-    except Exception as e:
-        print(f"Gemini image generation failed: {e}")
-        return ""
+        except Exception as e:
+            print(f"NVIDIA image generation failed for {ep['url']}: {e}")
+            continue
+
+    print("NVIDIA image: 모든 이미지 엔드포인트 실패 — 이미지 없이 진행")
+    return ""
 
 
 # ═════════════════════════════════════════════
-#  4단계: Gemini 문체 튜닝
+#  4단계: NVIDIA NIM 문체 튜닝
 # ═════════════════════════════════════════════
 def tune_with_mistral(draft: str, topic: str) -> str:
-    """Gemini를 활용하여 최종 문체 튜닝을 수행합니다. (함수명은 호환을 위해 유지)"""
-    return _gemini_chat(
+    """NVIDIA NIM을 활용하여 최종 문체 튜닝을 수행합니다. (함수명은 호환을 위해 유지)"""
+    return _nvidia_chat(
         [
             {"role": "system", "content": "Role: 너는 20년 경력의 베테랑 토목공학 기술자이자 파워 블로거야. Task: 아래의 초안을 바탕으로, 전문 용어의 정확성은 유지하되 독자들이 읽기 편하도록 '경어체(~해요, ~입니다)'를 섞어 매끄럽게 다듬어줘. Constraint: 문장은 너무 길지 않게 끊어서 작성하고, 기술적인 신뢰감이 느껴지는 문체를 사용해줘."},
             {"role": "user", "content": f"블로그 주제: {topic}\n\n아래 초안을 매끄러운 경어체로 다듬어줘:\n\n{draft}"},
@@ -487,7 +591,7 @@ def tune_with_mistral(draft: str, topic: str) -> str:
 # ═════════════════════════════════════════════
 def generate_seo_metadata(topic: str, final_text: str) -> dict:
     """SEO 태그 5개, 메타 설명, 이미지 Alt Text 3개를 생성합니다."""
-    raw = _gemini_chat(
+    raw = _nvidia_chat(
         [
             {"role": "system", "content": """블로그 SEO 전문가입니다. 반드시 아래 JSON 형식으로만 응답하세요.
 
@@ -535,24 +639,32 @@ def generate_seo_metadata(topic: str, final_text: str) -> dict:
 # ═════════════════════════════════════════════
 def tune_with_model(text: str, topic: str, model_key: str) -> str:
     info = TUNING_MODELS[model_key]
-    kwargs = {
-        "model": info["model"],
-        "api_key": _gemini_api_key(),
-        "messages": [
-            {"role": "system", "content": """전문 에디터입니다. 블로그 최종본의 문체를 윤문하세요.
+    messages = [
+        {"role": "system", "content": """전문 에디터입니다. 블로그 최종본의 문체를 윤문하세요.
 1. 기술적 정확성 유지, 더 매력적이고 읽기 쉬운 문체로.
 2. 구조(서론/본론/결론) 유지, 표현과 흐름 개선.
 3. 독자의 관심을 끄는 도입부와 마무리.
 4. ## 소제목 형식 유지.
 5. HTML 표/리스트가 있으면 그대로 유지."""},
-            {"role": "user", "content": f"주제: {topic}\n\n아래 최종본을 윤문하세요:\n\n{text}"},
-        ],
-        "temperature": 0.7,
-        "max_tokens": 8192,
-    }
-    
-    response = completion(**kwargs)
-    return (response.choices[0].message.content or "").strip()
+        {"role": "user", "content": f"주제: {topic}\n\n아래 최종본을 윤문하세요:\n\n{text}"},
+    ]
+    try:
+        response = completion(
+            model=info["model"],
+            api_base=NVIDIA_API_BASE,
+            api_key=_nvidia_api_key(),
+            messages=messages,
+            temperature=0.7,
+            max_tokens=8192,
+            timeout=240,
+        )
+        content = _clean_llm_text(response.choices[0].message.content or "")
+        if not content:
+            raise RuntimeError("빈 응답")
+        return content
+    except Exception as e:
+        print(f"[NVIDIA] 튜닝 모델 {model_key} 실패 → 기본 폴백 체인 사용: {e}")
+        return _nvidia_chat(messages, temperature=0.7, max_tokens=8192)
 
 
 # ═════════════════════════════════════════════
@@ -569,17 +681,17 @@ def create_docx(topic, draft, critique, revised, tuned_results, seo_data) -> byt
     doc.add_paragraph("")
 
     # 2단계: 초안
-    doc.add_heading("━━ 2단계: 초안 (Gemini 2.5 Flash) ━━", level=1)
+    doc.add_heading("━━ 2단계: 초안 (NVIDIA NIM) ━━", level=1)
     doc.add_paragraph(draft)
     doc.add_page_break()
 
     # 3단계: 비판
-    doc.add_heading("━━ 3단계: 기술적 비판 (Gemini 2.5 Flash) ━━", level=1)
+    doc.add_heading("━━ 3단계: 기술적 비판 (NVIDIA NIM) ━━", level=1)
     doc.add_paragraph(critique)
     doc.add_page_break()
 
     # 4단계: 최종 수정본
-    doc.add_heading("━━ 4단계: 최종 수정본 (Gemini 2.5 Flash) ━━", level=1)
+    doc.add_heading("━━ 4단계: 최종 수정본 (NVIDIA NIM) ━━", level=1)
     doc.add_paragraph(revised)
     doc.add_page_break()
 
@@ -605,7 +717,7 @@ def create_docx(topic, draft, critique, revised, tuned_results, seo_data) -> byt
 
 def call_llama_for_topics(anchor_text: str, news_text: str) -> dict:
     """
-    Gemini 2.5 Flash 모델로 수험 4개 + 실무 2개, 총 6개 주제 생성.
+    NVIDIA NIM 오픈 모델로 수험 4개 + 실무 2개, 총 6개 주제 생성.
     반환: {"exam": ["주제1",...], "field": ["주제5","주제6"]}
     """
     import os, json, re
@@ -637,7 +749,7 @@ Goal: 제공된 기출문제와 뉴스 데이터를 분석해서, 실무자들�
     user_prompt = f"""【기출문제 데이터】\n{anchor_text[:6000]}\n\n【최신 실무 뉴스 헤드라인】\n{news_text[:2000]}\n\n위 데이터를 종합해서 수험 주제 4개 + 실무 주제 2개를 JSON으로 응답하세요."""
 
     try:
-        raw = _gemini_chat(
+        raw = _nvidia_chat(
             [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -658,7 +770,7 @@ Goal: 제공된 기출문제와 뉴스 데이터를 분석해서, 실무자들�
         parsed = json.loads(raw.strip())
     except Exception as e:
         print(f"Error in call_llama_for_topics: {e}")
-        parsed = {"exam": [], "field": []}
+        parsed = {"exam": [], "field": [], "_error": str(e)[:500]}
 
     # 최소 보장
     if "exam" not in parsed: parsed["exam"] = []
@@ -667,7 +779,7 @@ Goal: 제공된 기출문제와 뉴스 데이터를 분석해서, 실무자들�
 
 
 # ═════════════════════════════════════════════
-#  과거 UI 조각(app_top.py / app_bottom.py) 호환용 별칭 — 전부 Gemini 호출
+#  과거 UI 조각(app_top.py / app_bottom.py) 호환용 별칭 — 전부 NVIDIA NIM 호출
 # ═════════════════════════════════════════════
 critique_with_gemini = critique_with_qwen
 critique_with_llama = critique_with_mistral_small
