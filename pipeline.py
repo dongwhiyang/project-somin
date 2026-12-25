@@ -46,22 +46,36 @@ NVIDIA_TEXT_MODELS = [
     "google/gemma-3-12b-it",
 ]
 
-# NVIDIA Visual GenAI NIM 이미지 생성 엔드포인트 — 위에서부터 시도, 실패 시 다음으로 폴백
+# NVIDIA Visual GenAI NIM 이미지 생성 엔드포인트 — 위에서부터 시도, 실패 시 다음으로 폴백.
+# 2026-12-25 build.nvidia.com 기준 "Free Endpoint: Available" 인 이미지 모델은 nvidia/cosmos3-nano 뿐이라
+# 1순위로 두고, 과거 FLUX 엔드포인트(현재 Free Endpoint 아님)는 폴백으로 남겨 둡니다.
 NVIDIA_IMAGE_ENDPOINTS = [
     {
+        "name": "cosmos3-nano",
+        "url": "https://ai.api.nvidia.com/v1/cosmos/nvidia/cosmos3-nano",
+        "kind": "cosmos",
+        "payload": {
+            "model_mode": "text2image",
+            "negative_prompt": "text, letters, words, watermark, logo, chart, signboard",
+            "num_inference_steps": 50,
+            "guidance_scale": 4,
+            "resolution": "720_16_9",
+        },
+        "max_prompt": 6000,
+    },
+    {
+        "name": "flux.2-klein-4b",
         "url": "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.2-klein-4b",
-        "payload": {"mode": "Image Generation", "width": 1024, "height": 1024, "seed": 0, "steps": 4},
+        "kind": "flux",
+        "payload": {"width": 1024, "height": 1024, "steps": 4},
         "max_prompt": 9000,
     },
     {
+        "name": "flux-3-image-klein",
         "url": "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux-3-image-klein",
-        "payload": {"width": 1024, "height": 1024, "steps": 16},
+        "kind": "flux",
+        "payload": {"width": 1024, "height": 1024, "steps": 50},
         "max_prompt": 1900,
-    },
-    {
-        "url": "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-schnell",
-        "payload": {"width": 1024, "height": 1024, "seed": 0, "steps": 4},
-        "max_prompt": 9000,
     },
 ]
 
@@ -104,13 +118,18 @@ def check_api_key(env_key: str) -> bool:
     return bool(val and len(val) > 5)
 
 
-# 직전에 성공한 텍스트 모델(다음 호출부터 우선 시도) / 마지막 LLM 오류
+# 직전에 성공한 텍스트 모델(다음 호출부터 우선 시도) / 마지막 LLM·이미지 오류
 _WORKING_TEXT_MODEL = ""
 LAST_LLM_ERROR = ""
+LAST_IMAGE_ERROR = ""
 
 
 def get_last_llm_error() -> str:
     return LAST_LLM_ERROR
+
+
+def get_last_image_error() -> str:
+    return LAST_IMAGE_ERROR
 
 
 def _clean_llm_text(text: str) -> str:
@@ -401,7 +420,7 @@ def revise_with_deepseek(draft: str, critique: str, topic: str, image_paths: lis
             img_info += f"- 이미지 {i}: {path} 관련 삽화 -> 본문에 [IMAGE_PLACEHOLDER_{i}] 라고 기재하세요.\n"
         img_info += "\n(중요: 위 [IMAGE_PLACEHOLDER_idx] 태그를 본문의 가장 적절한 위치에 삽입하세요. 해당 위치에 나중에 실제 이미지가 들어갈 예정입니다.)"
     else:
-        img_info = "\n\n(참고: 현재 사용 가능한 이미지 파일이 없습니다.)"
+        img_info = "\n\n(참고: 사용 가능한 삽화 파일이 없습니다. 이번 글에는 이미지를 넣지 않으므로 [IMAGE_PLACEHOLDER_idx] 같은 태그나 자리표시자를 절대 쓰지 마세요.)"
 
     final_text = _nvidia_chat(
         [
@@ -411,7 +430,7 @@ Goal: 제공된 초안과 비판 내용을 바탕으로 완성형 블로그 포�
 작성 및 수정 규칙:
 1. **자기소개 금지**: 글 시작 부분에 본인 소개 문구는 절대 넣지 마세요.
 2. **문체**: 친근한 경어체(~해요, ~입니다)를 사용하세요. 
-3. **이미지 배치**: 제공된 [IMAGE_PLACEHOLDER_idx] 태그를 본문의 가장 맥락에 맞는 위치(소제목 아래 등)에 자연스럽게 삽입하세요.
+3. **이미지 배치**: 삽화 목록이 제공된 경우에만 해당 [IMAGE_PLACEHOLDER_idx] 태그를 본문의 맥락에 맞는 위치(소제목 아래 등)에 삽입하세요. 삽화가 없으면 이미지 태그·자리표시자를 넣지 마세요.
 4. **구조**: ## 소제목, 표(table), 리스트를 활용하여 가독성을 높이세요.
 5. **최종본만 출력**: 다른 설명 없이 본문만 응답하세요."""},
             {"role": "user", "content": f"주제: {topic}\n\n【원본 초안】\n{draft}\n\n【통합 비판 가이드】\n{critique}{img_info}\n\n위 내용을 바탕으로 블로그 글을 작성해 주세요."},
@@ -447,15 +466,16 @@ Goal: 제공된 초안과 비판 내용을 바탕으로 완성형 블로그 포�
                     # 실패 시 기존 Base64 폴백
                     with open(path, "rb") as f:
                         b64 = base64.b64encode(f.read()).decode('utf-8')
-                        img_tag = f"![삽화 {i}](data:image/png;base64,{b64})"
+                        mime = "jpeg" if str(path).lower().endswith((".jpg", ".jpeg")) else "png"
+                        img_tag = f"![삽화 {i}](data:image/{mime};base64,{b64})"
                         
                 final_text = final_text.replace(f"[IMAGE_PLACE_HOLDER_{i}]", img_tag)
                 final_text = final_text.replace(f"[IMAGE_PLACEHOLDER_{i}]", img_tag)
             except Exception:
                 continue
     
-    # 기타 잔여 태그 제거
-    import re
+    # 기타 잔여 태그 제거 (이미지 생성 실패 시 남는 자리표시자도 함께 제거)
+    final_text = re.sub(r'\[IMAGE_PLACE_?HOLDER_\d+\]', '', final_text)
     final_text = re.sub(r'\[IMAGE_PROMPT:.*?\]', '', final_text).strip()
     
     return final_text
@@ -500,15 +520,42 @@ Goal: 초안의 기술적 논리와 가독성을 매섭게 비판해. 그리고 
     )
 
 # ═════════════════════════════════════════════
-#  이미지 생성: NVIDIA Visual GenAI NIM (FLUX, NVIDIA_API_KEY)
+#  이미지 생성: NVIDIA Visual GenAI NIM (cosmos3-nano 우선, FLUX 폴백)
 #  (호환을 위해 함수명 generate_image_from_nvidia 는 유지)
 # ═════════════════════════════════════════════
-def generate_image_from_nvidia(prompt: str, idx: int) -> str:
-    """NVIDIA NIM FLUX 이미지 API(`ai.api.nvidia.com/v1/genai/black-forest-labs/...`)로 삽화를 생성합니다.
+def _nvidia_image_headers(api_key: str) -> dict:
+    return {
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
 
-    flux.2-klein-4b → flux-3-image-klein → flux.1-schnell 순으로 시도하고,
+
+def _extract_nvidia_image_b64(data: dict) -> str:
+    """cosmos3-nano(b64_image) / FLUX(artifacts[0].base64) / OpenAI 호환(data[0].b64_json) 응답에서 이미지 추출."""
+    b64_data = data.get("b64_image") or ""
+    if b64_data:
+        return b64_data
+    artifacts = data.get("artifacts") or []
+    if artifacts:
+        finish = artifacts[0].get("finishReason", "")
+        if finish and finish != "SUCCESS":
+            return ""
+        return artifacts[0].get("base64", "")
+    if isinstance(data.get("data"), list) and data["data"]:
+        return data["data"][0].get("b64_json") or data["data"][0].get("url", "")
+    if data.get("image"):
+        return data["image"]
+    return ""
+
+
+def generate_image_from_nvidia(prompt: str, idx: int) -> str:
+    """NVIDIA Visual GenAI NIM으로 삽화를 생성합니다 (cosmos3-nano → flux.2-klein-4b → flux-3-image-klein 순).
+
     실패해도 예외를 던지지 않고 빈 문자열을 반환해 파이프라인은 이미지 없이 계속 진행합니다.
+    마지막 실패 사유는 LAST_IMAGE_ERROR 에 남습니다.
     """
+    global LAST_IMAGE_ERROR
     strict_prompt = (
         f"{prompt}, strictly no text, no letters, no words, no symbols, "
         "no signs, no labels, photorealistic, clean composition"
@@ -516,39 +563,33 @@ def generate_image_from_nvidia(prompt: str, idx: int) -> str:
 
     api_key = _nvidia_api_key()
     if not api_key:
+        LAST_IMAGE_ERROR = "NVIDIA_API_KEY가 설정되지 않았습니다."
         print("NVIDIA image: NVIDIA_API_KEY 없음")
         return ""
 
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-    }
+    headers = _nvidia_image_headers(api_key)
+    errors = []
 
     for ep in NVIDIA_IMAGE_ENDPOINTS:
+        name = ep.get("name") or ep["url"].split("/")[-1]
         try:
             payload = dict(ep["payload"])
             payload["prompt"] = strict_prompt[: ep.get("max_prompt", 9000)]
-            print(f"[NVIDIA image] 시도: {ep['url']}")
-            response = requests.post(ep["url"], headers=headers, json=payload, timeout=120)
-            print(f"[NVIDIA image] HTTP {response.status_code}")
+            print(f"[NVIDIA image] 시도: {name}")
+            response = requests.post(ep["url"], headers=headers, json=payload, timeout=180)
+            print(f"[NVIDIA image] {name} HTTP {response.status_code}")
             if response.status_code != 200:
-                print(f"NVIDIA image 오류 {response.status_code}: {response.text[:300]}")
+                msg = f"{name} HTTP {response.status_code}: {response.text[:200]}"
+                errors.append(msg)
+                print(f"NVIDIA image 오류 {msg}")
                 continue
 
             data = response.json()
-            artifacts = data.get("artifacts") or []
-            b64_data = ""
-            if artifacts:
-                finish = artifacts[0].get("finishReason", "")
-                if finish and finish != "SUCCESS":
-                    print(f"NVIDIA image: finishReason={finish}")
-                    continue
-                b64_data = artifacts[0].get("base64", "")
-            if not b64_data and isinstance(data.get("data"), list) and data["data"]:
-                b64_data = data["data"][0].get("b64_json") or data["data"][0].get("url", "")
+            b64_data = _extract_nvidia_image_b64(data)
             if not b64_data:
-                print(f"NVIDIA image: 응답에 이미지 없음 — {str(data)[:200]}")
+                msg = f"{name}: 응답에 이미지 없음 — {str(data)[:160]}"
+                errors.append(msg)
+                print(f"NVIDIA image: {msg}")
                 continue
 
             if str(b64_data).startswith("http"):
@@ -560,14 +601,44 @@ def generate_image_from_nvidia(prompt: str, idx: int) -> str:
             filename = f"images/generated_{int(time.time())}_{idx}.jpg"
             with open(filename, "wb") as f:
                 f.write(img_content)
-            print(f"Successfully saved image (NVIDIA): {filename}")
+            print(f"Successfully saved image (NVIDIA/{name}): {filename}")
+            LAST_IMAGE_ERROR = ""
             return filename
         except Exception as e:
-            print(f"NVIDIA image generation failed for {ep['url']}: {e}")
+            msg = f"{name}: {type(e).__name__}: {str(e)[:200]}"
+            errors.append(msg)
+            print(f"NVIDIA image generation failed for {name}: {e}")
             continue
 
+    LAST_IMAGE_ERROR = " | ".join(errors) or "알 수 없는 오류"
     print("NVIDIA image: 모든 이미지 엔드포인트 실패 — 이미지 없이 진행")
     return ""
+
+
+def debug_image_endpoints(prompt: str = "a modern construction site at sunrise, photorealistic, no text, no letters") -> list:
+    """각 NVIDIA 이미지 엔드포인트에 테스트 요청을 보내 HTTP 상태·응답을 돌려줍니다 (앱 디버그 패널용)."""
+    api_key = _nvidia_api_key()
+    if not api_key:
+        return [{"name": "-", "url": "-", "status": 0, "detail": "NVIDIA_API_KEY가 설정되지 않았습니다."}]
+    headers = _nvidia_image_headers(api_key)
+    results = []
+    for ep in NVIDIA_IMAGE_ENDPOINTS:
+        name = ep.get("name") or ep["url"].split("/")[-1]
+        payload = dict(ep["payload"])
+        payload["prompt"] = prompt[: ep.get("max_prompt", 9000)]
+        try:
+            r = requests.post(ep["url"], headers=headers, json=payload, timeout=180)
+            detail = r.text[:300]
+            if r.status_code == 200:
+                try:
+                    has_img = bool(_extract_nvidia_image_b64(r.json()))
+                    detail = f"이미지 {'생성됨' if has_img else '없음'} — {detail[:120]}"
+                except Exception:
+                    pass
+            results.append({"name": name, "url": ep["url"], "status": r.status_code, "detail": detail})
+        except Exception as e:
+            results.append({"name": name, "url": ep["url"], "status": 0, "detail": f"{type(e).__name__}: {str(e)[:200]}"})
+    return results
 
 
 # ═════════════════════════════════════════════

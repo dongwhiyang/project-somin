@@ -281,6 +281,8 @@ defaults = {
     "tuned_text": None,
     "seo_data": None,
     "image_paths": [],
+    "image_error": "",
+    "publish_result": None,
     "phase": 0,
     "auto_mode": False,
 }
@@ -359,6 +361,53 @@ st.markdown('<div style="height: 20px;"></div>', unsafe_allow_html=True)
 
 if selected_kws:
     st.caption(f"📡 오늘의 실무 키워드: {' | '.join(selected_kws)}")
+
+# ── 디버그 패널 (?debug=1): NVIDIA API 연결 점검 ──
+try:
+    _debug_on = str(st.query_params.get("debug", "")) == "1"
+except Exception:
+    _debug_on = False
+
+if _debug_on:
+    with st.expander("🩺 NVIDIA API 연결 점검 (디버그)", expanded=True):
+        if st.button("1) 이미지 엔드포인트 점검", key="dbg_img_probe"):
+            for r in _pipeline_module.debug_image_endpoints():
+                st.write(f"**{r['name']}** — HTTP {r['status']} · {r['detail'][:200]}")
+        if st.button("2) 샘플 삽화 1장 생성", key="dbg_img_gen"):
+            with st.spinner("샘플 삽화 생성 중..."):
+                _p = _pipeline_module.generate_image_from_nvidia(
+                    "a modern highway construction site with excavators at golden hour", 99)
+            if _p:
+                st.success(f"생성됨: {_p}")
+                st.image(_p)
+            else:
+                st.error(f"이미지 생성 실패: {_pipeline_module.get_last_image_error()[:600]}")
+        if st.button("3) 텍스트 모델 1줄 점검", key="dbg_txt"):
+            try:
+                _out = _pipeline_module._nvidia_chat(
+                    [{"role": "user", "content": "한 문장으로 'NVIDIA 연결 정상'이라고만 답하세요."}],
+                    temperature=0.1, max_tokens=200)
+                st.success(f"응답 (모델: {_pipeline_module._WORKING_TEXT_MODEL or '-'}): {_out[:200]}")
+            except Exception as e:
+                st.error(f"텍스트 호출 실패: {e}")
+        if st.button("4) 발행 인증 점검", key="dbg_auth"):
+            _info = []
+            try:
+                _info.append(f"BLOGGER_BLOG_ID: {'있음' if (os.getenv('BLOGGER_BLOG_ID') or 'BLOGGER_BLOG_ID' in st.secrets) else '없음'}")
+            except Exception as e:
+                _info.append(f"BLOGGER_BLOG_ID 확인 오류: {e}")
+            try:
+                _sec_tok = "GOOGLE_TOKEN_PICKLE_BASE64" in st.secrets
+            except Exception:
+                _sec_tok = False
+            _info.append(f"GOOGLE_TOKEN_PICKLE_BASE64: env={'있음' if os.getenv('GOOGLE_TOKEN_PICKLE_BASE64') else '없음'} / secrets={'있음' if _sec_tok else '없음'}")
+            try:
+                _creds = BloggerPublisher()._get_credentials()
+                _info.append(f"자격증명 로드 성공 · expired={getattr(_creds, 'expired', None)} · refresh_token={'있음' if getattr(_creds, 'refresh_token', None) else '없음'}")
+            except Exception as e:
+                _info.append(f"자격증명 로드 실패: {e}")
+            for _line in _info:
+                st.write(_line)
 
 # ═════════════════════════════════════════════
 #  Phase 0: 주제 선정
@@ -555,6 +604,7 @@ if st.session_state.phase == 1:
                 if path:
                     image_paths.append(path)
         st.session_state.image_paths = image_paths
+        st.session_state.image_error = _pipeline_module.get_last_image_error() if not image_paths else ""
 
         # ── 5단계: NVIDIA NIM 최종 수정 및 이미지 삽입 ──
         st.write("🤖 [4/4] NVIDIA NIM 최종 블로그 포스팅 작성 중...")
@@ -591,13 +641,16 @@ if st.session_state.phase == 1:
                 if blog_id:
                     pub = BloggerPublisher()
                     pub_result = pub.publish(title=topic_only, html_content=html_content, tags=seo_tags)
+                    st.session_state.publish_result = pub_result
                     if pub_result["success"]:
                         st.success(f"🎊 블로그 자동 발행 성공! {pub_result['message']}")
                     else:
                         st.error(f"❌ 자동 발행 실패: {pub_result['message']}")
                 else:
+                    st.session_state.publish_result = {"success": False, "message": "BLOGGER_BLOG_ID가 설정되지 않았습니다."}
                     st.warning("⚠️ 자동 발행 실패: BLOGGER_BLOG_ID가 설정되지 않았습니다.")
             except Exception as e:
+                st.session_state.publish_result = {"success": False, "message": f"자동 발행 중 오류: {e}"}
                 st.error(f"자동 발행 중 오류: {e}")
 
     st.session_state.phase = 2
@@ -615,6 +668,15 @@ if st.session_state.phase == 2:
 
     st.markdown('<hr class="divider">', unsafe_allow_html=True)
     st.markdown(f"### ✅ 원스톱 파이프라인 완료 — **{topic_short}**")
+
+    pub_res = st.session_state.get("publish_result")
+    if pub_res:
+        if pub_res.get("success"):
+            st.success(f"🎊 블로그 자동 발행 성공! {pub_res.get('message', '')}")
+            if pub_res.get("url"):
+                st.markdown(f"[▶ 발행된 글 열기]({pub_res['url']})")
+        else:
+            st.error(f"❌ 자동 발행 실패: {pub_res.get('message', '')}")
 
     # ── 최종 결과물 ──
     st.markdown("#### ✍️ 완성된 블로그 포스팅")
@@ -639,6 +701,8 @@ if st.session_state.phase == 2:
                 cols[i].image(p, caption=f"생성된 이미지 {i+1}")
         else:
             st.info("생성된 이미지가 없습니다. API 상태를 확인해 주세요.")
+            if st.session_state.get("image_error"):
+                st.caption(f"이미지 오류: {st.session_state.image_error[:500]}")
 
     # ── SEO ──
     with st.expander("🔍 SEO 메타데이터", expanded=False):
