@@ -8,13 +8,6 @@ from datetime import datetime
 from auto_pilot_260508 import load_status, run_pipeline, save_status
 
 if __name__ == "__main__":
-    # [일회성] 발행된 글 교정 요청이 있으면 먼저 처리합니다.
-    if os.path.exists("post_patch_request.json"):
-        print("[OneOff] post_patch_request.json 감지 — 발행된 글 교정을 실행합니다.")
-        import patch_post_once
-        patch_post_once.main()
-        raise SystemExit(0)
-
     status = load_status()
 
     if not status.get("enabled"):
