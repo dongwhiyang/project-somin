@@ -1,4 +1,5 @@
 .env
+.env.*
 *.pickle
 token.json
 credentials.json
@@ -8,3 +9,14 @@ images/
 *.docx
 *.md
 !implementation_plan.md
+
+# API keys & secrets (평문 키/인증 파일은 커밋 금지)
+api key.txt
+*[aA][pP][iI]*[kK][eE][yY]*.txt
+*[aA][pP][iI]*[kK][eE][yY]*.json
+*.pem
+*.key
+client_secret*.json
+credentials*.json
+token*.json
+token*.pickle
