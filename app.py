@@ -106,7 +106,65 @@ html, body, [class*="css"] { font-family: 'Noto Sans KR', sans-serif; }
     background: linear-gradient(135deg, #667eea, #f093fb);
     -webkit-background-clip: text; -webkit-text-fill-color: transparent;
 }
-.stat-label { font-size: 0.78rem; color: #888; margin-top: 2px; }
+.stat-label { font-size: 0.78rem; color: #A8B3CF; margin-top: 2px; }
+
+/* ── 다크 배경 가독성 보정 (Streamlit 기본 라이트 테마 텍스트가 어두워 보이는 문제) ── */
+.stApp, .stApp .stMarkdown { color: #E2E8F0; }
+.stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp h5, .stApp h6,
+.stApp [data-testid="stMarkdownContainer"] h1,
+.stApp [data-testid="stMarkdownContainer"] h2,
+.stApp [data-testid="stMarkdownContainer"] h3,
+.stApp [data-testid="stMarkdownContainer"] h4 { color: #F1F5F9 !important; }
+.stApp [data-testid="stMarkdownContainer"] p,
+.stApp [data-testid="stMarkdownContainer"] li,
+.stApp [data-testid="stMarkdownContainer"] strong,
+.stApp [data-testid="stMarkdownContainer"] em { color: #E2E8F0; }
+.stApp [data-testid="stCaptionContainer"],
+.stApp [data-testid="stCaptionContainer"] p,
+.stApp [data-testid="stCaptionContainer"] span { color: #CBD5E1 !important; }
+.stApp [data-testid="stWidgetLabel"],
+.stApp [data-testid="stWidgetLabel"] p,
+.stApp [data-testid="stWidgetLabel"] span,
+.stApp label[data-testid="stWidgetLabel"] { color: #E2E8F0 !important; }
+.stApp [data-testid="stRadio"] label,
+.stApp [data-testid="stRadio"] p,
+.stApp [data-testid="stRadio"] span { color: #E2E8F0 !important; }
+.stApp [data-testid="stRadio"] [role="radio"] > div:first-child { border-color: #94A3B8 !important; }
+.stApp [data-testid="stSpinner"], .stApp [data-testid="stSpinner"] *,
+.stApp .stSpinner, .stApp .stSpinner * { color: #E2E8F0 !important; }
+.stApp [data-testid="stExpander"] summary,
+.stApp [data-testid="stExpander"] summary p,
+.stApp [data-testid="stExpander"] summary span { color: #E2E8F0 !important; }
+.stApp [data-testid="stExpander"] { border-color: #334155 !important; }
+.stApp [data-testid="stTooltipIcon"] button,
+.stApp [data-testid="stTooltipIcon"] svg { color: #CBD5E1 !important; fill: #CBD5E1 !important; }
+
+/* 입력창: 다크 배경 위에서도 입력한 글자가 보이도록 */
+.stApp [data-testid="stTextAreaRootElement"],
+.stApp [data-testid="stTextInputRootElement"],
+.stApp [data-baseweb="textarea"],
+.stApp [data-baseweb="input"] {
+    background-color: #1E293B !important;
+    border-color: #475569 !important;
+}
+.stApp textarea, .stApp input[type="text"], .stApp input[type="number"],
+.stApp input[type="password"], .stApp input[type="email"], .stApp input[type="search"] {
+    background-color: transparent !important;
+    color: #F1F5F9 !important;
+    caret-color: #F1F5F9 !important;
+}
+.stApp textarea::placeholder, .stApp input::placeholder { color: #94A3B8 !important; opacity: 1 !important; }
+
+/* 알림 박스(st.info/success/warning/error)는 밝은 배경 유지 + 어두운 글자 */
+.stApp [data-testid="stAlert"] [data-testid="stMarkdownContainer"] p,
+.stApp [data-testid="stAlert"] [data-testid="stMarkdownContainer"] strong,
+.stApp [data-testid="stAlert"] [data-testid="stMarkdownContainer"] span,
+.stApp [data-testid="stAlert"] [data-testid="stAlertContentInfo"] p,
+.stApp [data-testid="stAlert"] [data-testid="stAlertContentInfo"] span { color: #1E293B !important; }
+
+/* 잠금(비활성) 버튼은 시각적으로 구분 */
+div.stButton > button:disabled { opacity: 0.4 !important; cursor: not-allowed !important; transform: none !important; box-shadow: none !important; }
+div.stButton > button p, div.stButton > button span { color: #FFFFFF !important; }
 
 div.stButton > button {
     background: linear-gradient(135deg, #667eea 0%, #764ba2 100%) !important;
