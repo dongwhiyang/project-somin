@@ -9,6 +9,14 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from scraper import scrape_all_keywords, format_news_for_prompt, scrape_competitor_blogs
+
+# Streamlit Community Cloud는 메인 스크립트(app.py)만 핫스왑하고,
+# 이미 import된 모듈(pipeline 등)은 이전 프로세스의 캐시를 계속 사용합니다.
+# 배포 직후 pipeline.py 변경사항이 바로 반영되도록 명시적으로 리로드합니다.
+import importlib
+import pipeline as _pipeline_module
+importlib.reload(_pipeline_module)
+
 from pipeline import (
     TUNING_MODELS, check_api_key, collect_gov_data,
     analyze_competitors_with_deepseek, generate_draft, critique_with_qwen, critique_with_mistral_small,
