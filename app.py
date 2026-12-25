@@ -362,7 +362,7 @@ st.markdown('<div style="height: 20px;"></div>', unsafe_allow_html=True)
 if selected_kws:
     st.caption(f"📡 오늘의 실무 키워드: {' | '.join(selected_kws)}")
 
-# ── 디버그 패널 (?debug=1): NVIDIA API 연결 점검 ──
+# ── 디버그 패널 (?debug=1): NVIDIA API 연결 점검 (텍스트·이미지·발행 인증) ──
 try:
     _debug_on = str(st.query_params.get("debug", "")) == "1"
 except Exception:
