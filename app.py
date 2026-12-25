@@ -363,6 +363,7 @@ if selected_kws:
     st.caption(f"📡 오늘의 실무 키워드: {' | '.join(selected_kws)}")
 
 # ── 디버그 패널 (?debug=1): NVIDIA API 연결 점검 (텍스트·이미지·발행 인증) ──
+#    ※ 이미지가 없을 때 원인은 Phase 2 🎨 expander 의 "이미지 오류" 캡션에 표시됩니다.
 try:
     _debug_on = str(st.query_params.get("debug", "")) == "1"
 except Exception:

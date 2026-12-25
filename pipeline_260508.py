@@ -47,22 +47,11 @@ NVIDIA_TEXT_MODELS = [
 ]
 
 # NVIDIA Visual GenAI NIM 이미지 생성 엔드포인트 — 위에서부터 시도, 실패 시 다음으로 폴백.
-# 2026-12-25 build.nvidia.com 기준 "Free Endpoint: Available" 인 이미지 모델은 nvidia/cosmos3-nano 뿐이라
-# 1순위로 두고, 과거 FLUX 엔드포인트(현재 Free Endpoint 아님)는 폴백으로 남겨 둡니다.
+# 2026-12-25 기준: NVIDIA 카탈로그에서 Free Endpoint 로 표시된 이미지 모델은 nvidia/cosmos3-nano 뿐이지만
+# 이 계정에서는 404 page not found(프리뷰 모델 미활성)였고, FLUX 엔드포인트는 HTTP 200 으로 호출 가능하나
+# 2026-12-19 이후 NVIDIA 측 가드레일 오작동으로 모든 프롬프트가 CONTENT_FILTERED(검은 자리표시자 이미지)를 반환합니다.
+# (NVIDIA 개발자 포럼 스레드 393394) → 가드레일이 복구되면 flux.2-klein-4b 부터 바로 이미지가 생성됩니다.
 NVIDIA_IMAGE_ENDPOINTS = [
-    {
-        "name": "cosmos3-nano",
-        "url": "https://ai.api.nvidia.com/v1/cosmos/nvidia/cosmos3-nano",
-        "kind": "cosmos",
-        "payload": {
-            "model_mode": "text2image",
-            "negative_prompt": "text, letters, words, watermark, logo, chart, signboard",
-            "num_inference_steps": 50,
-            "guidance_scale": 4,
-            "resolution": "720_16_9",
-        },
-        "max_prompt": 6000,
-    },
     {
         "name": "flux.2-klein-4b",
         "url": "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.2-klein-4b",
@@ -76,6 +65,19 @@ NVIDIA_IMAGE_ENDPOINTS = [
         "kind": "flux",
         "payload": {"width": 1024, "height": 1024, "steps": 50},
         "max_prompt": 1900,
+    },
+    {
+        "name": "cosmos3-nano",
+        "url": "https://ai.api.nvidia.com/v1/cosmos/nvidia/cosmos3-nano",
+        "kind": "cosmos",
+        "payload": {
+            "model_mode": "text2image",
+            "negative_prompt": "text, letters, words, watermark, logo, chart, signboard",
+            "num_inference_steps": 50,
+            "guidance_scale": 4,
+            "resolution": "720_16_9",
+        },
+        "max_prompt": 6000,
     },
 ]
 
@@ -540,10 +542,9 @@ def _extract_nvidia_image_b64(data: dict) -> str:
     if artifacts:
         art = artifacts[0]
         finish = str(art.get("finishReason") or "").upper()
-        if finish == "ERROR":
+        # CONTENT_FILTERED(가드레일 차단) 와 ERROR 는 검은 자리표시자 이미지이므로 성공으로 보지 않는다.
+        if finish in ("CONTENT_FILTERED", "ERROR"):
             return ""
-        # finishReason 이 SUCCESS 가 아니어도(CONTENT_FILTERED 등) base64 가 있으면 반환하고,
-        # 값 자체는 generate_image_from_nvidia 로그/LAST_IMAGE_ERROR 에 남긴다.
         return art.get("base64") or ""
     if isinstance(data.get("data"), list) and data["data"]:
         return data["data"][0].get("b64_json") or data["data"][0].get("url", "")
@@ -600,7 +601,8 @@ def generate_image_from_nvidia(prompt: str, idx: int) -> str:
             if finish_reason and str(finish_reason).upper() != "SUCCESS":
                 print(f"[NVIDIA image] {name} finishReason={finish_reason!r}")
             if not b64_data:
-                msg = f"{name}: 응답에 이미지 없음 (finishReason={finish_reason!r}) — {str(data)[:160]}"
+                reason = f"finishReason={finish_reason!r}" if finish_reason else str(data)[:160]
+                msg = f"{name}: 이미지 없음 ({reason})"
                 errors.append(msg)
                 print(f"NVIDIA image: {msg}")
                 continue
