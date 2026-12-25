@@ -16,7 +16,9 @@ from pipeline import (
     critique_with_mistral_small,
     generate_image_from_nvidia,
     revise_with_deepseek,
-    generate_seo_metadata
+    generate_seo_metadata,
+    fix_non_korean_mixed,
+    find_non_korean_issues
 )
 from blogger_publisher import BloggerPublisher
 
@@ -97,6 +99,7 @@ def md_to_html(md_text):
     html_output = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', html_output)
     html_output = re.sub(r'^### (.*?)$', r'<h3 style="border-left: 5px solid #667eea; padding-left:10px; color:#1a1a3e;">\1</h3>', html_output, flags=re.MULTILINE)
     html_output = re.sub(r'^## (.*?)$', r'<h2 style="background:#f8f9fa; padding:10px; border-radius:5px;">\1</h2>', html_output, flags=re.MULTILINE)
+    html_output = re.sub(r'^# (.*?)$', r'<h2 style="background:#f8f9fa; padding:10px; border-radius:5px;">\1</h2>', html_output, flags=re.MULTILINE)
     html_output = re.sub(r'!\[(.*?)\]\((.*?)\)', r'<img src="\2" alt="\1" style="max-width:100%; height:auto;"><br>', html_output)
     
     html_output = html_output.replace('\n', '<br />')
@@ -146,6 +149,11 @@ def run_pipeline():
     # 6. 최종 수정 및 발행
     print("[5/6] Finalizing blog post...")
     final_text = revise_with_deepseek(draft, combined_crit, topic_only, image_paths=image_paths)
+    final_text = re.sub(r"\[IMAGE_PLACE_?HOLDER_\d+\]", "", final_text)
+    final_text = re.sub(r"\[IMAGE_PROMPT:.*?\]", "", final_text, flags=re.DOTALL)
+    final_text = re.sub(r"</?think>", "", final_text, flags=re.IGNORECASE)
+    # 한국어 전용 규칙 위반(중국어/한자 혼입, 한국어에 붙은 영어 조각)을 발행 전에 교정
+    final_text = fix_non_korean_mixed(final_text)
     seo_data = generate_seo_metadata(topic_only, final_text)
     
     print("[6/6] Publishing to Google Blogger...")
@@ -155,11 +163,11 @@ def run_pipeline():
     final_text = re.sub(r"</?think>", "", final_text, flags=re.IGNORECASE)
 
     # 품질 점검 로그 (한자/CJK 혼입 여부)
-    cjk_samples = re.findall(r"[\u4e00-\u9fff]+", final_text)
-    if cjk_samples:
-        print(f"[QA] 한자/CJK 의심 표현 {len(cjk_samples)}건: {cjk_samples[:8]}")
+    remaining_issues = find_non_korean_issues(final_text)
+    if remaining_issues:
+        print(f"[QA] 발행 전 비한국어 의심 표현 {len(remaining_issues)}건: {remaining_issues[:8]}")
     else:
-        print("[QA] 한자/CJK 혼입 없음")
+        print("[QA] 발행 전 한자/CJK·영어 혼입 없음")
     print(f"[QA] final_text chars={len(final_text)}")
 
     html_content = md_to_html(final_text)

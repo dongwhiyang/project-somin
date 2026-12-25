@@ -465,6 +465,85 @@ def _nvidia_chat_json(
     raise RuntimeError(f"NVIDIA NIM JSON 호출 실패 — {LAST_LLM_ERROR}")
 
 
+# 한국어 전용 출력 규칙(KOREAN_ONLY_RULE) 위반 점검/교정용 패턴
+_HANZI_RE = re.compile(r"[\u4e00-\u9fff]+")
+_MIXED_LATIN_RE = re.compile(r"[A-Za-z]{3,}(?=[가-힣])|(?<=[가-힣])[A-Za-z]{3,}")
+_ALLOWED_LATIN = {
+    "BIM", "ESC", "TBM", "KCSC", "KDS", "SEO", "HTML", "CSS", "JSON", "URL", "API",
+    "AI", "IT", "GPS", "GNSS", "LVDT", "IPI", "CRD", "SPT", "CPT", "NMT", "TSP",
+}
+
+
+def find_non_korean_issues(text: str) -> list:
+    """본문에 섞인 중국어(한자)와 한국어에 부자연스럽게 붙은 영어 조각을 찾아 반환합니다."""
+    issues = _HANZI_RE.findall(text or "")
+    for m in _MIXED_LATIN_RE.finditer(text or ""):
+        token = m.group(0)
+        if token.upper() not in _ALLOWED_LATIN:
+            issues.append(token)
+    return list(dict.fromkeys(issues))
+
+
+def fix_non_korean_mixed(text: str, max_attempts: int = 2) -> str:
+    """발행 전 본문에 섞인 중국어(한자)·불필요한 영어 조각을 자연스러운 한국어로 치환합니다.
+
+    본문 전체를 다시 쓰지 않고, 문제 표현의 치환표(find→replace)만 받아 적용해
+    표·태그·문장 구조가 흐트러지지 않게 합니다. 교정 후에도 한자가 남으면 마지막 수단으로 제거합니다.
+    """
+    for attempt in range(1, max_attempts + 1):
+        issues = find_non_korean_issues(text)
+        if not issues:
+            print("[QA] 비한국어(한자/영어 혼입) 없음")
+            return text
+        print(f"[QA] 비한국어 혼입 의심 {len(issues)}건 (시도 {attempt}): {issues[:10]}")
+        lines = [ln for ln in text.split("\n") if find_non_korean_issues(ln)][:20]
+        context = "\n".join(f"- {ln[:600]}" for ln in lines)
+        try:
+            data = _nvidia_chat_json(
+                [
+                    {
+                        "role": "system",
+                        "content": "너는 한국어 교정 전문가야. 주어진 본문 조각에서 중국어(한자) 표현이나 "
+                        "한국어 문장에 부자연스럽게 섞인 영어 조각을 자연스러운 한국어로 고치는 치환표만 JSON으로 만들어. "
+                        "반드시 {\"replacements\": [{\"find\": \"원문 그대로의 문자열\", \"replace\": \"자연스러운 한국어\"}]} "
+                        "형식으로만 응답하고, 바뀌는 부분 외의 문장은 다시 쓰지 마세요. "
+                        "기술 약어(BIM, ESC, TBM, KCSC, KDS)와 단위(mm, m)는 그대로 둡니다." + KOREAN_ONLY_RULE,
+                    },
+                    {
+                        "role": "user",
+                        "content": f"【문제 표현】 {', '.join(issues[:20])}\n\n【문맥】\n{context}",
+                    },
+                ],
+                temperature=0.2,
+                max_tokens=2048,
+                validator=lambda o: isinstance(o, dict) and isinstance(o.get("replacements"), list),
+            )
+        except Exception as e:
+            print(f"[QA] 비한국어 교정 호출 실패: {e}")
+            break
+        applied = 0
+        for item in data.get("replacements", []):
+            if not isinstance(item, dict):
+                continue
+            find = str(item.get("find", ""))
+            repl = str(item.get("replace", ""))
+            if find and find != repl and find in text:
+                text = text.replace(find, repl)
+                applied += 1
+                print(f"[QA] 교정: '{find[:40]}' → '{repl[:40]}'")
+        print(f"[QA] 치환 {applied}건 적용")
+        if applied == 0:
+            break
+    remaining = find_non_korean_issues(text)
+    if remaining:
+        if _HANZI_RE.search(text):
+            text = re.sub(r"[\u4e00-\u9fff]+\s*", "", text)
+            print(f"[QA] 잔여 한자 강제 제거 후 남은 문제: {find_non_korean_issues(text)[:10]}")
+        else:
+            print(f"[QA] 잔여 비한국어 조각(확인 권장): {remaining[:10]}")
+    return text
+
+
 # ═════════════════════════════════════════════
 #  정부 공공 API 연동
 # ═════════════════════════════════════════════
