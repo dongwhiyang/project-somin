@@ -133,10 +133,24 @@ def check_api_key(env_key: str) -> bool:
     return bool(val and len(val) > 5)
 
 
-# 직전에 성공한 텍스트 모델(다음 호출부터 우선 시도) / 마지막 LLM·이미지 오류
+# 직전에 성공한 텍스트 모델(다음 호출부터 우선 시도) / 마지막 LLM·이미지 오류·진단 정보
 _WORKING_TEXT_MODEL = ""
 LAST_LLM_ERROR = ""
 LAST_IMAGE_ERROR = ""
+LAST_LLM_MODEL = ""
+LAST_FINISH_REASON = ""
+
+# JSON 응답이 중요한 호출(주제 선정·SEO)에서 우선 시도할 모델 순서.
+# 추론(reasoning) 토큰을 많이 쓰는 모델이 max_tokens를 소진해 JSON을 중간에 잘라먹는 문제가 있어
+# (2026-12-25 run 51732126436: glm-5.3-flash가 4096 토큰에서 JSON이 char 308에 끊김)
+# 상대적으로 안정적인 모델을 먼저 시도하고, 실패하면 전체 체인을 순서대로 모두 시도합니다.
+NVIDIA_JSON_MODELS = [
+    "qwen/qwen4-35b-a3b",
+    "z-ai/glm-5.3-flash",
+    "google/gemma-3-12b-it",
+    "moonshotai/kimi-k3.1-pro",
+    "nvidia/nemotron-3-ultra-550b-a55b",
+]
 
 
 def get_last_llm_error() -> str:
@@ -163,34 +177,97 @@ def _nvidia_text_models() -> list:
     return models
 
 
-def _nvidia_chat(messages: list, temperature: float = 0.7, max_tokens: int = 8192) -> str:
+def _json_text_models() -> list:
+    """JSON 호출 시도 순서: 직전에 성공한 모델 → NVIDIA_JSON_MODELS → 나머지 모델."""
+    models = list(NVIDIA_JSON_MODELS)
+    for m in NVIDIA_TEXT_MODELS:
+        if m not in models:
+            models.append(m)
+    if _WORKING_TEXT_MODEL in models:
+        models.remove(_WORKING_TEXT_MODEL)
+        models.insert(0, _WORKING_TEXT_MODEL)
+    return models
+
+
+def _nvidia_complete_one(model: str, messages: list, temperature: float, max_tokens: int):
+    """단일 NVIDIA NIM 모델 호출 → (content, finish_reason, reasoning_chars)."""
+    api_key = _nvidia_api_key()
+    response = completion(
+        model=f"openai/{model}",
+        api_base=NVIDIA_API_BASE,
+        api_key=api_key,
+        messages=messages,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        timeout=240,
+    )
+    choice = response.choices[0]
+    finish_reason = getattr(choice, "finish_reason", None)
+    message = choice.message
+    content = _clean_llm_text(getattr(message, "content", "") or "")
+    reasoning = (
+        getattr(message, "reasoning_content", None)
+        or getattr(message, "reasoning", None)
+        or ""
+    )
+    if isinstance(reasoning, (list, tuple)):
+        reasoning = "".join(str(x) for x in reasoning)
+    return content, finish_reason, len(str(reasoning))
+
+
+def _log_llm_call(tag: str, model: str, finish_reason, content_len: int, reasoning_len: int = 0):
+    """응답 원문 길이·종료 사유를 짧게 로그로 남겨 진단 가능하게 합니다."""
+    print(
+        f"[NVIDIA{tag}] model={model} finish_reason={finish_reason} "
+        f"chars={content_len} reasoning_chars={reasoning_len}"
+    )
+
+
+def _nvidia_chat(
+    messages: list,
+    temperature: float = 0.7,
+    max_tokens: int = 8192,
+    models: list | None = None,
+    retry_on_length: bool = False,
+) -> str:
     """NVIDIA NIM(OpenAI 호환 https://integrate.api.nvidia.com/v1) 무료 모델로 채팅을 호출합니다.
 
-    앞 모델이 404/410(폐기)·429(한도)·5xx·빈 응답 등으로 실패하면 다음 모델로 자동 폴백합니다.
-    모든 모델이 실패하면 시도별 오류를 모아 RuntimeError를 던집니다.
+    앞 모델이 404/410(폐기)·429(한도)·5xx·빈 응답·max_tokens 잘림(retry_on_length) 등으로 실패하면
+    다음 모델로 자동 폴백합니다. 모든 모델이 실패하면 시도별 오류를 모아 RuntimeError를 던집니다.
     """
-    global _WORKING_TEXT_MODEL, LAST_LLM_ERROR
+    global _WORKING_TEXT_MODEL, LAST_LLM_ERROR, LAST_LLM_MODEL, LAST_FINISH_REASON
     api_key = _nvidia_api_key()
     if not api_key:
         LAST_LLM_ERROR = "NVIDIA_API_KEY가 설정되지 않았습니다."
         raise RuntimeError(LAST_LLM_ERROR)
 
+    attempts = list(models) if models else _nvidia_text_models()
     errors = []
-    for model in _nvidia_text_models():
+    truncated = None  # (content, model, finish_reason)
+    for model in attempts:
         try:
-            response = completion(
-                model=f"openai/{model}",
-                api_base=NVIDIA_API_BASE,
-                api_key=api_key,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                timeout=240,
+            content, finish_reason, reasoning_len = _nvidia_complete_one(
+                model, messages, temperature, max_tokens
             )
-            content = _clean_llm_text(response.choices[0].message.content or "")
+            _log_llm_call("", model, finish_reason, len(content), reasoning_len)
             if not content:
-                raise RuntimeError("빈 응답 (reasoning 토큰만 소진되었을 수 있음)")
+                raise RuntimeError(
+                    f"빈 응답 (finish_reason={finish_reason}, reasoning_chars={reasoning_len} "
+                    "— reasoning 토큰만 소진되었을 수 있음)"
+                )
+            if retry_on_length and str(finish_reason).lower() == "length":
+                if truncated is None or len(content) > len(truncated[0]):
+                    truncated = (content, model, finish_reason)
+                msg = (
+                    f"{model} → 응답이 max_tokens({max_tokens})에서 잘림 "
+                    f"(finish_reason=length, chars={len(content)})"
+                )
+                errors.append(msg)
+                print(f"[NVIDIA] {msg} — 다음 모델 시도")
+                continue
             _WORKING_TEXT_MODEL = model
+            LAST_LLM_MODEL = model
+            LAST_FINISH_REASON = str(finish_reason or "")
             LAST_LLM_ERROR = ""
             return content
         except Exception as e:
@@ -200,8 +277,192 @@ def _nvidia_chat(messages: list, temperature: float = 0.7, max_tokens: int = 819
             low = str(e).lower()
             if "authenticationerror" in low or re.search(r"\b(401|403)\b", low):
                 break  # 키/권한 문제면 다른 모델도 동일 실패
+    if truncated is not None:
+        content, model, finish_reason = truncated
+        print(
+            f"[NVIDIA] 모든 모델이 잘렸지만 가장 긴 응답 사용 | model={model} "
+            f"finish_reason={finish_reason} chars={len(content)}"
+        )
+        _WORKING_TEXT_MODEL = model
+        LAST_LLM_MODEL = model
+        LAST_FINISH_REASON = str(finish_reason or "")
+        LAST_LLM_ERROR = " | ".join(errors)
+        return content
     LAST_LLM_ERROR = " | ".join(errors) or "알 수 없는 오류"
     raise RuntimeError(f"NVIDIA NIM 텍스트 호출 실패 — {LAST_LLM_ERROR}")
+
+
+def _strip_code_fences(text: str) -> str:
+    t = (text or "").strip()
+    m = re.search(r"```(?:json|JSON)?\s*(.*?)```", t, re.DOTALL)
+    if m:
+        return m.group(1).strip()
+    return t
+
+
+def _repair_truncated_json(text: str) -> str:
+    """max_tokens로 중간에 잘린 JSON의 문자열·괄호를 닫아 최대한 복구합니다."""
+    in_str = False
+    esc = False
+    stack = []
+    out = []
+    for ch in text:
+        out.append(ch)
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                stack.append("}")
+            elif ch == "[":
+                stack.append("]")
+            elif ch in "}]":
+                if stack and stack[-1] == ch:
+                    stack.pop()
+    if in_str:
+        if out and out[-1] == "\\":
+            out.pop()
+        out.append('"')
+    repaired = "".join(out).rstrip()
+    while repaired and repaired[-1] in ",:":
+        repaired = repaired[:-1].rstrip()
+    repaired += "".join(reversed(stack))
+    return repaired
+
+
+def _parse_json_candidate(raw: str):
+    """LLM 응답 원문에서 JSON 객체를 꺼냅니다. 반환: (dict | None, repaired 여부)."""
+    if not raw:
+        return None, False
+    text = _strip_code_fences(raw)
+    start = text.find("{")
+    if start == -1:
+        return None, False
+    candidate = text[start:]
+    decoder = json.JSONDecoder()
+    # 1) 깨끗한 JSON (뒤에 잡설이 붙어 있어도 raw_decode로 첫 객체만 읽음)
+    try:
+        obj, _ = decoder.raw_decode(candidate)
+        if isinstance(obj, dict):
+            return obj, False
+    except Exception:
+        pass
+    # 2) 중괄호 범위만 잘라 파싱
+    end = candidate.rfind("}")
+    if end != -1:
+        chunk = candidate[: end + 1]
+        try:
+            obj = json.loads(chunk)
+            if isinstance(obj, dict):
+                return obj, False
+        except Exception:
+            pass
+        # 제어문자 제거 후 재시도
+        try:
+            obj = json.loads(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", chunk))
+            if isinstance(obj, dict):
+                return obj, False
+        except Exception:
+            pass
+    # 3) 잘린 JSON 복구 시도
+    try:
+        obj = json.loads(_repair_truncated_json(candidate))
+        if isinstance(obj, dict):
+            return obj, True
+    except Exception:
+        pass
+    return None, False
+
+
+def _nvidia_chat_json(
+    messages: list,
+    temperature: float = 0.7,
+    max_tokens: int = 8192,
+    validator=None,
+    models: list | None = None,
+) -> dict:
+    """JSON 응답을 요구하는 NVIDIA NIM 호출.
+
+    - 모델별로 호출하며 JSON 파싱 실패·구조 검증 실패·잘림(finish_reason=length 포함) 시 다음 모델로 넘어갑니다.
+    - 모든 모델이 실패하면 마지막 수단으로 잘린 JSON 복구본을 사용합니다.
+    """
+    global _WORKING_TEXT_MODEL, LAST_LLM_ERROR, LAST_LLM_MODEL, LAST_FINISH_REASON
+    api_key = _nvidia_api_key()
+    if not api_key:
+        LAST_LLM_ERROR = "NVIDIA_API_KEY가 설정되지 않았습니다."
+        raise RuntimeError(LAST_LLM_ERROR)
+
+    attempts = list(models) if models else _json_text_models()
+    errors = []
+    repaired_fallback = None  # (obj, model, finish_reason)
+    for model in attempts:
+        try:
+            content, finish_reason, reasoning_len = _nvidia_complete_one(
+                model, messages, temperature, max_tokens
+            )
+            _log_llm_call(" JSON", model, finish_reason, len(content), reasoning_len)
+            if not content:
+                raise RuntimeError(
+                    f"빈 응답 (finish_reason={finish_reason}, reasoning_chars={reasoning_len})"
+                )
+            obj, repaired = _parse_json_candidate(content)
+            if obj is None:
+                msg = (
+                    f"{model} → JSON 파싱 실패 (finish_reason={finish_reason}, "
+                    f"chars={len(content)})"
+                )
+                errors.append(msg)
+                print(f"[NVIDIA JSON] {msg} — 다음 모델 시도")
+                continue
+            if validator is not None and not validator(obj):
+                msg = (
+                    f"{model} → JSON 구조 검증 실패 (finish_reason={finish_reason}, "
+                    f"chars={len(content)})"
+                )
+                errors.append(msg)
+                print(f"[NVIDIA JSON] {msg} — 다음 모델 시도")
+                continue
+            if repaired:
+                if repaired_fallback is None:
+                    repaired_fallback = (obj, model, finish_reason)
+                msg = (
+                    f"{model} → JSON이 잘려 복구됨 (finish_reason={finish_reason}, "
+                    f"chars={len(content)})"
+                )
+                errors.append(msg)
+                print(f"[NVIDIA JSON] {msg} — 더 나은 응답을 위해 다음 모델 시도")
+                continue
+            _WORKING_TEXT_MODEL = model
+            LAST_LLM_MODEL = model
+            LAST_FINISH_REASON = str(finish_reason or "")
+            LAST_LLM_ERROR = ""
+            return obj
+        except Exception as e:
+            err = f"{model} → {type(e).__name__}: {str(e)[:300]}"
+            errors.append(err)
+            print(f"[NVIDIA JSON] 호출 실패, 다음 모델 시도 | {err}")
+            low = str(e).lower()
+            if "authenticationerror" in low or re.search(r"\b(401|403)\b", low):
+                break
+    if repaired_fallback is not None:
+        obj, model, finish_reason = repaired_fallback
+        print(
+            f"[NVIDIA JSON] 모든 모델 실패 — 잘린 응답 복구본 사용 | model={model} "
+            f"finish_reason={finish_reason}"
+        )
+        _WORKING_TEXT_MODEL = model
+        LAST_LLM_MODEL = model
+        LAST_FINISH_REASON = str(finish_reason or "")
+        LAST_LLM_ERROR = " | ".join(errors)
+        return obj
+    LAST_LLM_ERROR = " | ".join(errors) or "알 수 없는 오류"
+    raise RuntimeError(f"NVIDIA NIM JSON 호출 실패 — {LAST_LLM_ERROR}")
 
 
 # ═════════════════════════════════════════════
@@ -324,7 +585,8 @@ Goal: 주어진 상위 노출 경쟁 블로그 글들을 분석하여, 우리가
             {"role": "user", "content": f"주제: {topic}\n\n【경쟁 블로그 본문 샘플】\n{combined_text}\n\n위 내용들을 바탕으로 벤치마킹 분석을 작성해 주세요."},
         ],
         temperature=0.6,
-        max_tokens=3000,
+        max_tokens=4096,
+        retry_on_length=True,
     )
     
 def auto_pick_topic(topics_data: dict) -> str:
@@ -343,7 +605,8 @@ def auto_pick_topic(topics_data: dict) -> str:
             {"role": "user", "content": f"주제 후보 목록:\n{topics_list_str}"},
         ],
         temperature=0.7,
-        max_tokens=2048,
+        max_tokens=4096,
+        retry_on_length=True,
     )
     # 만약 AI가 서술형으로 답변했을 경우를 대비해 목록에 있는지 확인
     for t in all_topics:
@@ -375,6 +638,7 @@ Goal: 선택된 주제와 API 데이터, 그리고 경쟁사 분석 데이터를
         ],
         temperature=0.7,
         max_tokens=8192,
+        retry_on_length=True,
     )
 
 
@@ -419,6 +683,7 @@ Goal: 초안의 기술적 논리와 가독성을 매섭게 비판해. 그리고 
         ],
         temperature=0.4,
         max_tokens=8192,
+        retry_on_length=True,
     )
 
 
@@ -452,6 +717,7 @@ Goal: 제공된 초안과 비판 내용을 바탕으로 완성형 블로그 포�
         ],
         temperature=0.6,
         max_tokens=8192,
+        retry_on_length=True,
     )
     
     # 이미지 호스팅 업로드 헬퍼
@@ -491,7 +757,7 @@ Goal: 제공된 초안과 비판 내용을 바탕으로 완성형 블로그 포�
     
     # 기타 잔여 태그 제거 (이미지 생성 실패 시 남는 자리표시자도 함께 제거)
     final_text = re.sub(r'\[IMAGE_PLACE_?HOLDER_\d+\]', '', final_text)
-    final_text = re.sub(r'\[IMAGE_PROMPT:.*?\]', '', final_text).strip()
+    final_text = re.sub(r'\[IMAGE_PROMPT:.*?\]', '', final_text, flags=re.DOTALL).strip()
     
     return final_text
 
@@ -531,6 +797,7 @@ Goal: 초안의 기술적 논리와 가독성을 매섭게 비판해. 그리고 
         ],
         temperature=0.4,
         max_tokens=8192,
+        retry_on_length=True,
     )
 
 # ═════════════════════════════════════════════
@@ -731,6 +998,7 @@ def tune_with_mistral(draft: str, topic: str) -> str:
         ],
         temperature=0.4,
         max_tokens=8192,
+        retry_on_length=True,
     )
 
 
@@ -739,48 +1007,47 @@ def tune_with_mistral(draft: str, topic: str) -> str:
 #  5단계 부가: SEO 메타데이터 생성
 # ═════════════════════════════════════════════
 def generate_seo_metadata(topic: str, final_text: str) -> dict:
-    """SEO 태그 5개, 메타 설명, 이미지 Alt Text 3개를 생성합니다."""
-    raw = _nvidia_chat(
-        [
-            {"role": "system", "content": """블로그 SEO 전문가입니다. 반드시 아래 JSON 형식으로만 응답하세요.
+    """SEO 태그 5개, 메타 설명, 이미지 Alt Text 3개를 생성합니다 (JSON 파싱 실패 시 폴백)."""
+    fallback = {
+        "seo_tags": [topic[:10], "건설", "실무", "기술사"],
+        "meta_description": f"{topic} — 건설/토목 전문 기술 가이드. 실무자와 수험생을 위한 깊이 있는 분석.",
+        "url_slug": re.sub(r'[^a-zA-Z0-9]+', '-', topic)[:50].lower().strip('-'),
+        "image_alt_texts": ["관련 이미지"],
+    }
+
+    def _valid_seo(obj) -> bool:
+        return isinstance(obj, dict) and isinstance(obj.get("seo_tags"), list) and len(obj.get("seo_tags")) > 0
+
+    try:
+        parsed = _nvidia_chat_json(
+            [
+                {"role": "system", "content": """블로그 SEO 전문가입니다. 반드시 아래 JSON 형식으로만 응답하세요.
 
 {
   "seo_tags": ["태그1", "태그2", "태그3", "태그4", "태그5"],
   "meta_description": "150자 내외의 메타 설명문",
   "image_alt_texts": ["이미지1 대체텍스트", "이미지2 대체텍스트", "이미지3 대체텍스트"]
 }""" + KOREAN_ONLY_RULE},
-            {"role": "user", "content": f"주제: {topic}\n\n본문 요약:\n{final_text[:2000]}\n\n네이버/구글 검색 최적화 태그 5개, 메타 설명문(150자), 이미지 Alt Text 3개를 JSON으로 생성하세요."},
-        ],
-        temperature=0.5,
-        max_tokens=2048,
-    )
-    
-    # 1. 마크다운 코드 블록 및 불필요한 텍스트 제거
-    raw = re.sub(r'```(?:json)?', '', raw)
-    raw = re.sub(r'```', '', raw)
-    
-    # 2. 가장 바깥쪽 { } 추출
-    try:
-        start = raw.find('{')
-        end = raw.rfind('}')
-        if start != -1 and end != -1:
-            raw = raw[start:end+1]
-            
-        # 3. 제어 문자 제거 및 파싱
-        raw_clean = re.sub(r'[\x00-\x1F\x7F]', '', raw)
-        # 따옴표 내부의 줄바꿈 처리 (JSON 위반 방지)
-        raw_clean = raw_clean.replace('\n', '\\n').replace('\r', '\\r')
-        # 하지만 키값 사이의 줄바꿈은 유지해야 하므로 다시 복구 (복잡하지만 안전하게)
-        raw_clean = raw_clean.replace('}\\n', '}').replace('",\\n', '",')
-        
-        return json.loads(raw_clean)
+                {"role": "user", "content": f"주제: {topic}\n\n본문 요약:\n{final_text[:2000]}\n\n네이버/구글 검색 최적화 태그 5개, 메타 설명문(150자), 이미지 Alt Text 3개를 JSON으로 생성하세요."},
+            ],
+            temperature=0.5,
+            max_tokens=4096,
+            validator=_valid_seo,
+        )
     except Exception as e:
         print(f"JSON Parsing failed: {e}")
-        return {
-            "seo_tags": [topic[:10], "건설", "실무", "기술사"],
-            "meta_description": f"{topic}에 대한 전문 기술 가이드입니다.",
-            "image_alt_texts": ["관련 이미지"]
-        }
+        return fallback
+
+    if not isinstance(parsed, dict):
+        return fallback
+    if not isinstance(parsed.get("seo_tags"), list) or not parsed.get("seo_tags"):
+        parsed["seo_tags"] = fallback["seo_tags"]
+    if not parsed.get("meta_description"):
+        parsed["meta_description"] = fallback["meta_description"]
+    if not isinstance(parsed.get("image_alt_texts"), list) or not parsed.get("image_alt_texts"):
+        parsed["image_alt_texts"] = fallback["image_alt_texts"]
+    parsed.setdefault("url_slug", fallback["url_slug"])
+    return parsed
 
 
 # ═════════════════════════════════════════════
@@ -798,22 +1065,16 @@ def tune_with_model(text: str, topic: str, model_key: str) -> str:
         {"role": "user", "content": f"주제: {topic}\n\n아래 최종본을 윤문하세요:\n\n{text}"},
     ]
     try:
-        response = completion(
-            model=info["model"],
-            api_base=NVIDIA_API_BASE,
-            api_key=_nvidia_api_key(),
-            messages=messages,
+        return _nvidia_chat(
+            messages,
             temperature=0.7,
             max_tokens=8192,
-            timeout=240,
+            models=[info["model"].removeprefix("openai/")],
+            retry_on_length=True,
         )
-        content = _clean_llm_text(response.choices[0].message.content or "")
-        if not content:
-            raise RuntimeError("빈 응답")
-        return content
     except Exception as e:
         print(f"[NVIDIA] 튜닝 모델 {model_key} 실패 → 기본 폴백 체인 사용: {e}")
-        return _nvidia_chat(messages, temperature=0.7, max_tokens=8192)
+        return _nvidia_chat(messages, temperature=0.7, max_tokens=8192, retry_on_length=True)
 
 
 # ═════════════════════════════════════════════
@@ -897,33 +1158,39 @@ Goal: 제공된 기출문제와 뉴스 데이터를 분석해서, 실무자들�
 
     user_prompt = f"""【기출문제 데이터】\n{anchor_text[:6000]}\n\n【최신 실무 뉴스 헤드라인】\n{news_text[:2000]}\n\n위 데이터를 종합해서 수험 주제 4개 + 실무 주제 2개를 JSON으로 응답하세요."""
 
+    def _valid_topics(obj) -> bool:
+        if not isinstance(obj, dict):
+            return False
+        exam = obj.get("exam", [])
+        field = obj.get("field", [])
+        if not isinstance(exam, list) or not isinstance(field, list):
+            return False
+        return any(isinstance(x, str) and x.strip() for x in exam + field)
+
     try:
-        raw = _nvidia_chat(
+        parsed = _nvidia_chat_json(
             [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.8,
-            max_tokens=4096,
+            max_tokens=8192,
+            validator=_valid_topics,
         )
-        
-        # JSON 추출 (코드블록 제거)
-        match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.DOTALL)
-        if match:
-            raw = match.group(1)
-        else:
-            start, end = raw.find("{"), raw.rfind("}")
-            if start != -1 and end != -1:
-                raw = raw[start:end + 1]
-
-        parsed = json.loads(raw.strip())
     except Exception as e:
         print(f"Error in call_llama_for_topics: {e}")
         parsed = {"exam": [], "field": [], "_error": str(e)[:500]}
 
-    # 최소 보장
-    if "exam" not in parsed: parsed["exam"] = []
-    if "field" not in parsed: parsed["field"] = []
+    if not isinstance(parsed, dict):
+        parsed = {"exam": [], "field": [], "_error": "LLM 응답이 JSON 객체가 아닙니다."}
+
+    # 정규화: 문자열만 남기고 개수 제한 (수험 4 + 실무 2)
+    exam = [str(x).strip() for x in parsed.get("exam", []) if isinstance(x, str) and x.strip()]
+    field = [str(x).strip() for x in parsed.get("field", []) if isinstance(x, str) and x.strip()]
+    parsed["exam"] = exam[:4]
+    parsed["field"] = field[:2]
+    if not parsed["exam"] and not parsed["field"] and "_error" not in parsed:
+        parsed["_error"] = "유효한 주제가 없습니다."
     return parsed
 
 

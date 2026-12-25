@@ -116,6 +116,8 @@ def run_pipeline():
     all_topics = topics.get("exam", []) + topics.get("field", [])
     if not all_topics:
         print("ERROR: No topics selected.")
+        if topics.get("_error"):
+            print(f"ERROR detail: {str(topics['_error'])[:500]}")
         return False
         
     selected_topic = random.choice(all_topics)
@@ -147,6 +149,19 @@ def run_pipeline():
     seo_data = generate_seo_metadata(topic_only, final_text)
     
     print("[6/6] Publishing to Google Blogger...")
+    # 발행 직전 안전 정리: 잔여 이미지 자리표시자·이미지 프롬프트 태그·think 태그 제거
+    final_text = re.sub(r"\[IMAGE_PLACE_?HOLDER_\d+\]", "", final_text)
+    final_text = re.sub(r"\[IMAGE_PROMPT:.*?\]", "", final_text, flags=re.DOTALL)
+    final_text = re.sub(r"</?think>", "", final_text, flags=re.IGNORECASE)
+
+    # 품질 점검 로그 (한자/CJK 혼입 여부)
+    cjk_samples = re.findall(r"[\u4e00-\u9fff]+", final_text)
+    if cjk_samples:
+        print(f"[QA] 한자/CJK 의심 표현 {len(cjk_samples)}건: {cjk_samples[:8]}")
+    else:
+        print("[QA] 한자/CJK 혼입 없음")
+    print(f"[QA] final_text chars={len(final_text)}")
+
     html_content = md_to_html(final_text)
     seo_tags = seo_data.get("seo_tags", []) if seo_data else []
     
@@ -167,19 +182,27 @@ if __name__ == "__main__":
         print("[Notice] Automation switch is OFF. Stopping task.")
         exit(0)
         
+    is_manual = os.getenv("GITHUB_EVENT_NAME", "") == "workflow_dispatch"
     now = time.time()
-    if now < status.get("next_run", 0):
+    if not is_manual and now < status.get("next_run", 0):
         remaining = int((status["next_run"] - now) / 60)
         print(f"[Wait] Approx. {remaining} minutes left until next run.")
         exit(0)
 
     # 실행!
-    success = run_pipeline()
-    
-    if success:
-        # 다음 실행 시간 설정 (4~5시간 사이 랜덤)
-        interval = random.uniform(4 * 3600, 5 * 3600)
-        status["last_run"] = time.time()
-        status["next_run"] = time.time() + interval
-        save_status(status)
-        print(f"Next Run Scheduled: {datetime.fromtimestamp(status['next_run']).strftime('%Y-%m-%d %H:%M:%S')}")
+    try:
+        success = run_pipeline()
+    except Exception as e:
+        print(f"[ERROR] Auto Pilot pipeline raised an exception: {type(e).__name__}: {e}")
+        raise SystemExit(1)
+
+    if not success:
+        print("[ERROR] Auto Pilot pipeline failed — automation_status.json is not updated.")
+        raise SystemExit(1)
+
+    # 다음 실행 시간 설정 (4~5시간 사이 랜덤)
+    interval = random.uniform(4 * 3600, 5 * 3600)
+    status["last_run"] = time.time()
+    status["next_run"] = time.time() + interval
+    save_status(status)
+    print(f"Next Run Scheduled: {datetime.fromtimestamp(status['next_run']).strftime('%Y-%m-%d %H:%M:%S')}")
