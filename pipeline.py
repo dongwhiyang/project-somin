@@ -36,15 +36,30 @@ KCSC_API_KEY = os.getenv("KCSC_API_KEY", "")
 LAW_API_KEY = os.getenv("LAW_API_KEY", "")
 DATA_GO_KR_API_KEY = os.getenv("DATA_GO_KR_API_KEY", "")
 
-# NVIDIA NIM 무료(Free Endpoint) 텍스트 모델 — 위에서부터 시도하고 실패(404/410/429/5xx 등)하면
-# 다음 모델로 자동 폴백합니다. (2026-12-25 기준 https://integrate.api.nvidia.com/v1/models 목록)
+# NVIDIA NIM 무료(Free Endpoint) 텍스트 모델 — 위에서부터 시도하고 실패(404/410/429/5xx/타임아웃/빈 응답 등)하면
+# 다음 모델로 자동 폴백합니다.
+# 2026-12-29 정리 (근거: 실행 로그 52262432989·52379289988·52205216744 등 + https://integrate.api.nvidia.com/v1/models):
+#   - nvidia/nemotron-3-ultra-550b-a55b, google/gemma-3-12b-it → 매 호출 404 (제공 종료) → 제거
+#   - qwen/qwen4-35b-a3b → 최근 모든 성공 실행에서 쓰인 검증 모델 (1순위)
+#   - z-ai/glm-5.3-flash, moonshotai/kimi-k3.1-pro → 404는 아니지만 사고(reasoning) 토큰 폭주로
+#     빈 응답·타임아웃이 잦음 → 사고 억제(enable_thinking=false) + 재시도로 보완
+#   - minimaxai/minimax-m3.1-flash, nvidia/nemotron-3.5-lightning-30b-a3b → 2026-12-29 /v1/models 목록과
+#     NVIDIA 모델 페이지(Free Endpoint: Available)에서 확인한 예비 후보 (죽은 모델이면 즉시 건너뜀)
 NVIDIA_TEXT_MODELS = [
-    "z-ai/glm-5.3-flash",
     "qwen/qwen4-35b-a3b",
+    "z-ai/glm-5.3-flash",
+    "minimaxai/minimax-m3.1-flash",
     "moonshotai/kimi-k3.1-pro",
-    "nvidia/nemotron-3-ultra-550b-a55b",
-    "google/gemma-3-12b-it",
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
 ]
+
+# NVIDIA NIM 호출 방어 설정 — 환경변수로 조정 가능
+NVIDIA_REQUEST_TIMEOUT = float(os.getenv("NVIDIA_REQUEST_TIMEOUT", "150"))    # 1순위 모델 요청 타임아웃(초)
+NVIDIA_FALLBACK_TIMEOUT = float(os.getenv("NVIDIA_FALLBACK_TIMEOUT", "90"))  # 폴백 모델 요청 타임아웃(초)
+NVIDIA_MAX_ATTEMPTS = max(1, int(os.getenv("NVIDIA_MAX_ATTEMPTS", "2")))     # 모델당 최대 시도 횟수
+NVIDIA_RETRY_BACKOFF = float(os.getenv("NVIDIA_RETRY_BACKOFF", "4"))         # 지수 백오프 기본 대기(초)
+NVIDIA_MAX_TOKENS_CAP = 16384                                                  # reasoning 폭주·잘림 시 max_tokens 상한
+MIN_PUBLISHABLE_CHARS = 300                                                    # 발행 최소 본문 길이(품질 가드)
 
 # NVIDIA Visual GenAI NIM 이미지 생성 엔드포인트 — 위에서부터 시도, 실패 시 다음으로 폴백.
 # 2026-12-25 기준: NVIDIA 카탈로그에서 Free Endpoint 로 표시된 이미지 모델은 nvidia/cosmos3-nano 뿐이지만
@@ -147,10 +162,13 @@ LAST_FINISH_REASON = ""
 NVIDIA_JSON_MODELS = [
     "qwen/qwen4-35b-a3b",
     "z-ai/glm-5.3-flash",
-    "google/gemma-3-12b-it",
+    "minimaxai/minimax-m3.1-flash",
     "moonshotai/kimi-k3.1-pro",
-    "nvidia/nemotron-3-ultra-550b-a55b",
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
 ]
+
+# 프로세스 안에서 404/410 등 영구 오류로 확인된 모델 — 이후 호출에서 즉시 건너뜁니다.
+_DEAD_MODELS: set = set()
 
 
 def get_last_llm_error() -> str:
@@ -189,18 +207,56 @@ def _json_text_models() -> list:
     return models
 
 
-def _nvidia_complete_one(model: str, messages: list, temperature: float, max_tokens: int):
-    """단일 NVIDIA NIM 모델 호출 → (content, finish_reason, reasoning_chars)."""
+_BAD_REQUEST_RE = re.compile(r"badrequesterror|invalid_request_error|error code: 400\b|\b400 bad request\b")
+_PERMANENT_MODEL_ERROR_RE = re.compile(
+    r"notfounderror|model[_ ]?not[_ ]?found|error code: (?:404|410)\b|\b404 not found\b|\b410 gone\b|"
+    r"deprecated|no such model|model not found"
+)
+_AUTH_ERROR_RE = re.compile(
+    r"authenticationerror|invalid api key|unauthorized|error code: (?:401|403)\b|permission denied"
+)
+_TRANSIENT_ERROR_RE = re.compile(
+    r"timeout|timed out|apiconnectionerror|connection error|connection reset|"
+    r"error code: (?:408|409|425|429|500|502|503|504)\b|rate ?limit|too many requests|"
+    r"service unavailable|overloaded|temporar"
+)
+
+
+def _nvidia_complete_one(
+    model: str,
+    messages: list,
+    temperature: float,
+    max_tokens: int,
+    timeout: float | None = None,
+    disable_thinking: bool = True,
+):
+    """단일 NVIDIA NIM 모델 호출 → (content, finish_reason, reasoning_chars).
+
+    추론(reasoning) 모델이 사고 토큰만 쓰다 본문을 비우거나 max_tokens 에서 잘리는 문제를 줄이려고
+    chat_template_kwargs 로 thinking 을 끄고 호출합니다. 지원하지 않는 모델이 400 을 내면 파라미터를 빼고 재시도합니다.
+    """
     api_key = _nvidia_api_key()
-    response = completion(
+    kwargs = dict(
         model=f"openai/{model}",
         api_base=NVIDIA_API_BASE,
         api_key=api_key,
         messages=messages,
         temperature=temperature,
         max_tokens=max_tokens,
-        timeout=240,
+        timeout=float(timeout or NVIDIA_REQUEST_TIMEOUT),
+        num_retries=0,  # LiteLLM 내부 재시도로 인한 장시간 대기 방지 (재시도는 아래 체인 로직에서 통제)
     )
+    if disable_thinking:
+        kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False, "thinking": False}}
+    try:
+        response = completion(**kwargs)
+    except Exception as e:
+        if disable_thinking and _BAD_REQUEST_RE.search(str(e).lower()):
+            print(f"[NVIDIA] {model} → 사고 억제 파라미터 거부(400) — 파라미터 없이 재시도 | {str(e)[:200]}")
+            kwargs.pop("extra_body", None)
+            response = completion(**kwargs)
+        else:
+            raise
     choice = response.choices[0]
     finish_reason = getattr(choice, "finish_reason", None)
     message = choice.message
@@ -213,6 +269,113 @@ def _nvidia_complete_one(model: str, messages: list, temperature: float, max_tok
     if isinstance(reasoning, (list, tuple)):
         reasoning = "".join(str(x) for x in reasoning)
     return content, finish_reason, len(str(reasoning))
+
+
+def _mark_success(model: str, finish_reason):
+    global _WORKING_TEXT_MODEL, LAST_LLM_MODEL, LAST_FINISH_REASON, LAST_LLM_ERROR
+    _WORKING_TEXT_MODEL = model
+    LAST_LLM_MODEL = model
+    LAST_FINISH_REASON = str(finish_reason or "")
+    LAST_LLM_ERROR = ""
+
+
+def _resolve_attempts(models: list | None, json_mode: bool = False) -> list:
+    """죽은 모델(404 등)을 제외한 시도 목록. 전부 죽은 모델로 기억돼 있으면 기억을 비우고 다시 시도합니다."""
+    if models is not None:
+        base = list(models)
+    else:
+        base = _json_text_models() if json_mode else _nvidia_text_models()
+    live = [m for m in base if m not in _DEAD_MODELS]
+    if not live:
+        _DEAD_MODELS.clear()
+        live = base
+    return live
+
+
+def _iter_nvidia_responses(
+    attempts: list,
+    messages: list,
+    temperature: float,
+    max_tokens: int,
+    errors: list,
+    tag: str = "",
+):
+    """모델 체인을 타임아웃·지수 백오프 재시도·사고 억제와 함께 호출하고, 본문이 있는 응답(dict)을 하나씩 yield 합니다.
+
+    - 404/410 등 영구 오류 모델은 _DEAD_MODELS 에 기록해 다음 호출부터 즉시 건너뜁니다.
+    - 타임아웃/429/5xx/빈 응답은 NVIDIA_MAX_ATTEMPTS 만큼 지수 백오프로 재시도합니다.
+    - finish_reason=length 로 본문이 비면 max_tokens 를 2배(최대 NVIDIA_MAX_TOKENS_CAP)로 올려 같은 모델을 한 번 더 시도합니다.
+    - 호출부가 응답을 채택하지 않고 계속 진행하면, 잘린 응답(finish_reason=length)은 max_tokens 를 키워
+      같은 모델을 한 번 더 시도한 뒤 다음 모델로 넘어갑니다.
+    """
+    for idx, model in enumerate(attempts):
+        timeout = NVIDIA_REQUEST_TIMEOUT if idx == 0 else min(NVIDIA_REQUEST_TIMEOUT, NVIDIA_FALLBACK_TIMEOUT)
+        req_max_tokens = max_tokens
+        for attempt in range(1, NVIDIA_MAX_ATTEMPTS + 1):
+            try:
+                content, finish_reason, reasoning_len = _nvidia_complete_one(
+                    model, messages, temperature, req_max_tokens, timeout=timeout
+                )
+            except Exception as e:
+                err = f"{model} → {type(e).__name__}: {str(e)[:300]}"
+                errors.append(err)
+                low = str(e).lower()
+                if _AUTH_ERROR_RE.search(low):
+                    print(f"[NVIDIA{tag}] 인증 오류 — 다른 모델도 동일하게 실패하므로 중단 | {err}")
+                    return
+                if _PERMANENT_MODEL_ERROR_RE.search(low):
+                    _DEAD_MODELS.add(model)
+                    print(f"[NVIDIA{tag}] 사용 불가 모델(404/410 등) — 이후 호출에서 제외 | {err}")
+                    break
+                print(f"[NVIDIA{tag}] 호출 실패 | {err}")
+                if _TRANSIENT_ERROR_RE.search(low) and attempt < NVIDIA_MAX_ATTEMPTS:
+                    wait = NVIDIA_RETRY_BACKOFF * (2 ** (attempt - 1))
+                    print(f"[NVIDIA{tag}] {model} 일시 오류 — {wait:.0f}초 후 재시도 ({attempt}/{NVIDIA_MAX_ATTEMPTS - 1})")
+                    time.sleep(wait)
+                    continue
+                break
+            _log_llm_call(tag, model, finish_reason, len(content), reasoning_len)
+            is_length = str(finish_reason).lower() == "length"
+            if not content:
+                if is_length and req_max_tokens < NVIDIA_MAX_TOKENS_CAP and attempt < NVIDIA_MAX_ATTEMPTS:
+                    bumped = min(req_max_tokens * 2, NVIDIA_MAX_TOKENS_CAP)
+                    msg = (
+                        f"{model} → 빈 응답 (finish_reason=length, reasoning_chars={reasoning_len}) "
+                        f"— max_tokens {req_max_tokens}→{bumped} 로 재시도"
+                    )
+                    errors.append(msg)
+                    print(f"[NVIDIA{tag}] {msg}")
+                    req_max_tokens = bumped
+                    continue
+                msg = (
+                    f"빈 응답 (finish_reason={finish_reason}, reasoning_chars={reasoning_len} "
+                    "— reasoning 토큰만 소진되었을 수 있음)"
+                )
+                errors.append(f"{model} → {msg}")
+                print(f"[NVIDIA{tag}] {model} → {msg}")
+                if attempt < NVIDIA_MAX_ATTEMPTS:
+                    wait = NVIDIA_RETRY_BACKOFF * (2 ** (attempt - 1))
+                    print(f"[NVIDIA{tag}] {model} 빈 응답 — {wait:.0f}초 후 재시도")
+                    time.sleep(wait)
+                    continue
+                break
+            yield {
+                "model": model,
+                "content": content,
+                "finish_reason": finish_reason,
+                "reasoning_len": reasoning_len,
+                "max_tokens": req_max_tokens,
+            }
+            # 호출부가 이 응답을 채택하지 않고 다음 응답을 요청한 경우
+            if is_length and req_max_tokens < NVIDIA_MAX_TOKENS_CAP and attempt < NVIDIA_MAX_ATTEMPTS:
+                bumped = min(req_max_tokens * 2, NVIDIA_MAX_TOKENS_CAP)
+                print(
+                    f"[NVIDIA{tag}] {model} 응답이 max_tokens({req_max_tokens})에서 잘림 — "
+                    f"max_tokens {bumped} 로 같은 모델 재시도"
+                )
+                req_max_tokens = bumped
+                continue
+            break
 
 
 def _log_llm_call(tag: str, model: str, finish_reason, content_len: int, reasoning_len: int = 0):
@@ -235,57 +398,36 @@ def _nvidia_chat(
     앞 모델이 404/410(폐기)·429(한도)·5xx·빈 응답·max_tokens 잘림(retry_on_length) 등으로 실패하면
     다음 모델로 자동 폴백합니다. 모든 모델이 실패하면 시도별 오류를 모아 RuntimeError를 던집니다.
     """
-    global _WORKING_TEXT_MODEL, LAST_LLM_ERROR, LAST_LLM_MODEL, LAST_FINISH_REASON
+    global LAST_LLM_ERROR
     api_key = _nvidia_api_key()
     if not api_key:
         LAST_LLM_ERROR = "NVIDIA_API_KEY가 설정되지 않았습니다."
         raise RuntimeError(LAST_LLM_ERROR)
 
-    attempts = list(models) if models else _nvidia_text_models()
+    attempts = _resolve_attempts(models)
     errors = []
     truncated = None  # (content, model, finish_reason)
-    for model in attempts:
-        try:
-            content, finish_reason, reasoning_len = _nvidia_complete_one(
-                model, messages, temperature, max_tokens
+    for res in _iter_nvidia_responses(attempts, messages, temperature, max_tokens, errors, tag=""):
+        model, content, finish_reason = res["model"], res["content"], res["finish_reason"]
+        if retry_on_length and str(finish_reason).lower() == "length":
+            if truncated is None or len(content) > len(truncated[0]):
+                truncated = (content, model, finish_reason)
+            msg = (
+                f"{model} → 응답이 max_tokens({res['max_tokens']})에서 잘림 "
+                f"(finish_reason=length, chars={len(content)})"
             )
-            _log_llm_call("", model, finish_reason, len(content), reasoning_len)
-            if not content:
-                raise RuntimeError(
-                    f"빈 응답 (finish_reason={finish_reason}, reasoning_chars={reasoning_len} "
-                    "— reasoning 토큰만 소진되었을 수 있음)"
-                )
-            if retry_on_length and str(finish_reason).lower() == "length":
-                if truncated is None or len(content) > len(truncated[0]):
-                    truncated = (content, model, finish_reason)
-                msg = (
-                    f"{model} → 응답이 max_tokens({max_tokens})에서 잘림 "
-                    f"(finish_reason=length, chars={len(content)})"
-                )
-                errors.append(msg)
-                print(f"[NVIDIA] {msg} — 다음 모델 시도")
-                continue
-            _WORKING_TEXT_MODEL = model
-            LAST_LLM_MODEL = model
-            LAST_FINISH_REASON = str(finish_reason or "")
-            LAST_LLM_ERROR = ""
-            return content
-        except Exception as e:
-            err = f"{model} → {type(e).__name__}: {str(e)[:300]}"
-            errors.append(err)
-            print(f"[NVIDIA] 텍스트 호출 실패, 다음 모델 시도 | {err}")
-            low = str(e).lower()
-            if "authenticationerror" in low or re.search(r"\b(401|403)\b", low):
-                break  # 키/권한 문제면 다른 모델도 동일 실패
+            errors.append(msg)
+            print(f"[NVIDIA] {msg} — 다음 모델 시도")
+            continue
+        _mark_success(model, finish_reason)
+        return content
     if truncated is not None:
         content, model, finish_reason = truncated
         print(
             f"[NVIDIA] 모든 모델이 잘렸지만 가장 긴 응답 사용 | model={model} "
             f"finish_reason={finish_reason} chars={len(content)}"
         )
-        _WORKING_TEXT_MODEL = model
-        LAST_LLM_MODEL = model
-        LAST_FINISH_REASON = str(finish_reason or "")
+        _mark_success(model, finish_reason)
         LAST_LLM_ERROR = " | ".join(errors)
         return content
     LAST_LLM_ERROR = " | ".join(errors) or "알 수 없는 오류"
@@ -392,73 +534,53 @@ def _nvidia_chat_json(
     - 모델별로 호출하며 JSON 파싱 실패·구조 검증 실패·잘림(finish_reason=length 포함) 시 다음 모델로 넘어갑니다.
     - 모든 모델이 실패하면 마지막 수단으로 잘린 JSON 복구본을 사용합니다.
     """
-    global _WORKING_TEXT_MODEL, LAST_LLM_ERROR, LAST_LLM_MODEL, LAST_FINISH_REASON
+    global LAST_LLM_ERROR
     api_key = _nvidia_api_key()
     if not api_key:
         LAST_LLM_ERROR = "NVIDIA_API_KEY가 설정되지 않았습니다."
         raise RuntimeError(LAST_LLM_ERROR)
 
-    attempts = list(models) if models else _json_text_models()
+    attempts = _resolve_attempts(models, json_mode=True)
     errors = []
     repaired_fallback = None  # (obj, model, finish_reason)
-    for model in attempts:
-        try:
-            content, finish_reason, reasoning_len = _nvidia_complete_one(
-                model, messages, temperature, max_tokens
+    for res in _iter_nvidia_responses(attempts, messages, temperature, max_tokens, errors, tag=" JSON"):
+        model, content, finish_reason = res["model"], res["content"], res["finish_reason"]
+        obj, repaired = _parse_json_candidate(content)
+        if obj is None:
+            msg = (
+                f"{model} → JSON 파싱 실패 (finish_reason={finish_reason}, "
+                f"chars={len(content)})"
             )
-            _log_llm_call(" JSON", model, finish_reason, len(content), reasoning_len)
-            if not content:
-                raise RuntimeError(
-                    f"빈 응답 (finish_reason={finish_reason}, reasoning_chars={reasoning_len})"
-                )
-            obj, repaired = _parse_json_candidate(content)
-            if obj is None:
-                msg = (
-                    f"{model} → JSON 파싱 실패 (finish_reason={finish_reason}, "
-                    f"chars={len(content)})"
-                )
-                errors.append(msg)
-                print(f"[NVIDIA JSON] {msg} — 다음 모델 시도")
-                continue
-            if validator is not None and not validator(obj):
-                msg = (
-                    f"{model} → JSON 구조 검증 실패 (finish_reason={finish_reason}, "
-                    f"chars={len(content)})"
-                )
-                errors.append(msg)
-                print(f"[NVIDIA JSON] {msg} — 다음 모델 시도")
-                continue
-            if repaired:
-                if repaired_fallback is None:
-                    repaired_fallback = (obj, model, finish_reason)
-                msg = (
-                    f"{model} → JSON이 잘려 복구됨 (finish_reason={finish_reason}, "
-                    f"chars={len(content)})"
-                )
-                errors.append(msg)
-                print(f"[NVIDIA JSON] {msg} — 더 나은 응답을 위해 다음 모델 시도")
-                continue
-            _WORKING_TEXT_MODEL = model
-            LAST_LLM_MODEL = model
-            LAST_FINISH_REASON = str(finish_reason or "")
-            LAST_LLM_ERROR = ""
-            return obj
-        except Exception as e:
-            err = f"{model} → {type(e).__name__}: {str(e)[:300]}"
-            errors.append(err)
-            print(f"[NVIDIA JSON] 호출 실패, 다음 모델 시도 | {err}")
-            low = str(e).lower()
-            if "authenticationerror" in low or re.search(r"\b(401|403)\b", low):
-                break
+            errors.append(msg)
+            print(f"[NVIDIA JSON] {msg} — 다음 모델 시도")
+            continue
+        if validator is not None and not validator(obj):
+            msg = (
+                f"{model} → JSON 구조 검증 실패 (finish_reason={finish_reason}, "
+                f"chars={len(content)})"
+            )
+            errors.append(msg)
+            print(f"[NVIDIA JSON] {msg} — 다음 모델 시도")
+            continue
+        if repaired:
+            if repaired_fallback is None:
+                repaired_fallback = (obj, model, finish_reason)
+            msg = (
+                f"{model} → JSON이 잘려 복구됨 (finish_reason={finish_reason}, "
+                f"chars={len(content)})"
+            )
+            errors.append(msg)
+            print(f"[NVIDIA JSON] {msg} — 더 나은 응답을 위해 다음 모델 시도")
+            continue
+        _mark_success(model, finish_reason)
+        return obj
     if repaired_fallback is not None:
         obj, model, finish_reason = repaired_fallback
         print(
             f"[NVIDIA JSON] 모든 모델 실패 — 잘린 응답 복구본 사용 | model={model} "
             f"finish_reason={finish_reason}"
         )
-        _WORKING_TEXT_MODEL = model
-        LAST_LLM_MODEL = model
-        LAST_FINISH_REASON = str(finish_reason or "")
+        _mark_success(model, finish_reason)
         LAST_LLM_ERROR = " | ".join(errors)
         return obj
     LAST_LLM_ERROR = " | ".join(errors) or "알 수 없는 오류"
@@ -878,6 +1000,76 @@ Goal: 초안의 기술적 논리와 가독성을 매섭게 비판해. 그리고 
         max_tokens=8192,
         retry_on_length=True,
     )
+
+
+# ═════════════════════════════════════════════
+#  교차 비판 안전 실행 + 발행 품질 가드
+# ═════════════════════════════════════════════
+CRITIQUE_SKIPPED_NOTICE = (
+    "(비판 단계를 건너뜀 — 추가 비판 없이 원본 초안을 바탕으로 최종본을 작성하세요.)"
+)
+
+
+def is_publishable_text(text: str) -> bool:
+    """발행 전 품질 가드: 본문이 비었거나 너무 짧으면 발행하지 않습니다."""
+    return len((text or "").strip()) >= MIN_PUBLISHABLE_CHARS
+
+
+def run_cross_critique(draft: str, topic: str) -> dict:
+    """기술/논리 비판과 가독성/문체 비판을 병렬로 실행하고, 실패해도 예외를 던지지 않습니다.
+
+    - 한쪽만 성공하면 성공한 비판만 사용합니다.
+    - 둘 다 실패하면 combined="" 를 반환하고, 호출부는 비판 단계를 건너뛰고 초안 기반으로 계속 진행합니다.
+    반환: {"combined": str, "tech_ok": bool, "style_ok": bool, "errors": [str]}
+    """
+    import concurrent.futures
+
+    def _run(name, fn):
+        try:
+            text = (fn(draft, topic) or "").strip()
+            if not text:
+                return name, "", "빈 응답"
+            return name, text, None
+        except Exception as e:
+            return name, "", f"{type(e).__name__}: {str(e)[:400]}"
+
+    results = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(_run, "tech", critique_with_qwen),
+            executor.submit(_run, "style", critique_with_mistral_small),
+        ]
+        for fut in futures:
+            name, text, err = fut.result()
+            results[name] = (text, err)
+
+    tech_text, tech_err = results.get("tech", ("", "실행되지 않음"))
+    style_text, style_err = results.get("style", ("", "실행되지 않음"))
+    errors = []
+    if tech_err:
+        errors.append(f"기술/논리 비판 실패: {tech_err}")
+    if style_err:
+        errors.append(f"가독성/문체 비판 실패: {style_err}")
+    for e in errors:
+        print(f"[Critique] {e}")
+
+    parts = []
+    if tech_text:
+        parts.append(f"【기술/논리 비판 (NVIDIA NIM)】\n{tech_text}")
+    if style_text:
+        parts.append(f"【가독성/문체 비판 (NVIDIA NIM)】\n{style_text}")
+    combined = "\n\n".join(parts)
+    if not combined:
+        print("[Critique] 두 비판 모두 실패 — 비판 단계를 건너뛰고 초안 기반으로 최종본을 작성합니다.")
+    elif len(parts) == 1:
+        print("[Critique] 한쪽 비판만 성공 — 성공한 비판만 반영합니다.")
+    return {
+        "combined": combined,
+        "tech_ok": bool(tech_text),
+        "style_ok": bool(style_text),
+        "errors": errors,
+    }
+
 
 # ═════════════════════════════════════════════
 #  이미지 생성: NVIDIA Visual GenAI NIM (cosmos3-nano 우선, FLUX 폴백)

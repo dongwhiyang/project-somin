@@ -14,6 +14,9 @@ from pipeline import (
     generate_draft,
     critique_with_qwen,
     critique_with_mistral_small,
+    run_cross_critique,
+    is_publishable_text,
+    CRITIQUE_SKIPPED_NOTICE,
     generate_image_from_nvidia,
     revise_with_deepseek,
     generate_seo_metadata,
@@ -131,11 +134,12 @@ def run_pipeline():
     print("[2/6] Generating technical draft...")
     draft = generate_draft(topic_only, combined_text, "", "")
     
-    # 4. 병렬 비판
+    # 4. 병렬 비판 — 한쪽/둘 다 실패해도 파이프라인을 죽이지 않고 진행
     print("[3/6] Cross-critiquing (Parallel)...")
-    crit_q = critique_with_qwen(draft, topic_only)
-    crit_m = critique_with_mistral_small(draft, topic_only)
-    combined_crit = f"【기술/논리 비판 (NVIDIA NIM)】\n{crit_q}\n\n【가독성/문체 비판 (NVIDIA NIM)】\n{crit_m}"
+    critique_result = run_cross_critique(draft, topic_only)
+    combined_crit = critique_result["combined"]
+    if not combined_crit:
+        print("[3/6] 비판 결과 없음 — 비판 단계를 건너뛰고 초안으로 진행합니다.")
 
     # 5. 이미지 생성
     print("[4/6] Generating AI illustrations...")
@@ -148,7 +152,13 @@ def run_pipeline():
 
     # 6. 최종 수정 및 발행
     print("[5/6] Finalizing blog post...")
-    final_text = revise_with_deepseek(draft, combined_crit, topic_only, image_paths=image_paths)
+    try:
+        final_text = revise_with_deepseek(
+            draft, combined_crit or CRITIQUE_SKIPPED_NOTICE, topic_only, image_paths=image_paths
+        )
+    except Exception as e:
+        print(f"[Fallback] 최종 수정 실패 ({type(e).__name__}: {str(e)[:300]}) — 이미 만든 초안으로 발행을 계속합니다.")
+        final_text = draft
     final_text = re.sub(r"\[IMAGE_PLACE_?HOLDER_\d+\]", "", final_text)
     final_text = re.sub(r"\[IMAGE_PROMPT:.*?\]", "", final_text, flags=re.DOTALL)
     final_text = re.sub(r"</?think>", "", final_text, flags=re.IGNORECASE)
@@ -169,6 +179,11 @@ def run_pipeline():
     else:
         print("[QA] 발행 전 한자/CJK·영어 혼입 없음")
     print(f"[QA] final_text chars={len(final_text)}")
+
+    # 품질 가드: 빈 본문·퇴화된 본문은 발행하지 않음
+    if not is_publishable_text(final_text):
+        print(f"[ERROR] 최종 본문이 비었거나 너무 짧습니다 (chars={len(final_text.strip())}) — 발행을 중단합니다.")
+        return False
 
     html_content = md_to_html(final_text)
     seo_tags = seo_data.get("seo_tags", []) if seo_data else []

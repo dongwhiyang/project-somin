@@ -20,6 +20,7 @@ importlib.reload(_pipeline_module)
 from pipeline import (
     TUNING_MODELS, check_api_key, collect_gov_data,
     analyze_competitors_with_deepseek, generate_draft, critique_with_qwen, critique_with_mistral_small,
+    run_cross_critique, is_publishable_text, CRITIQUE_SKIPPED_NOTICE,
     generate_image_from_nvidia,
     revise_with_deepseek, tune_with_mistral, generate_seo_metadata, create_docx,
     auto_pick_topic, call_llama_for_topics
@@ -575,24 +576,12 @@ if st.session_state.phase == 1:
             st.error(f"초안 작성 오류: {e}")
             st.stop()
 
-        # ── 3단계: NVIDIA NIM 병렬 비판 ──
+        # ── 3단계: NVIDIA NIM 병렬 비판 (한쪽/둘 다 실패해도 계속 진행) ──
         st.write("🔍 [2/5] NVIDIA NIM 교차 비판 중 (병렬)...")
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-            fut_q = executor.submit(critique_with_qwen, draft, topic_only)
-            fut_m = executor.submit(critique_with_mistral_small, draft, topic_only)
-            try:
-                critique_q = fut_q.result()
-            except Exception as e:
-                critique_q = f"[NVIDIA 비판1 실패] {e}"
-            try:
-                critique_m = fut_m.result()
-            except Exception as e:
-                critique_m = f"[NVIDIA 비판2 실패] {e}"
-
-        combined_crit = (
-            f"【팩트/논리 비판 (NVIDIA NIM)】\n{critique_q}"
-            f"\n\n---\n\n【구조/가독성 비판 (NVIDIA NIM)】\n{critique_m}"
-        )
+        critique_result = run_cross_critique(draft, topic_only)
+        if critique_result["errors"]:
+            st.warning("비판 일부 실패 (계속 진행): " + " / ".join(critique_result["errors"])[:400])
+        combined_crit = critique_result["combined"]
         st.session_state.combined_critique = combined_crit
 
         # ── 4단계: 이미지 자동 생성 ──
@@ -610,12 +599,19 @@ if st.session_state.phase == 1:
         # ── 5단계: NVIDIA NIM 최종 수정 및 이미지 삽입 ──
         st.write("🤖 [4/4] NVIDIA NIM 최종 블로그 포스팅 작성 중...")
         try:
-            final_report = revise_with_deepseek(draft, combined_crit, topic_only, image_paths=image_paths)
+            final_report = revise_with_deepseek(
+                draft, combined_crit or CRITIQUE_SKIPPED_NOTICE, topic_only, image_paths=image_paths
+            )
             st.session_state.final_report = final_report
             st.session_state.tuned_text = final_report
         except Exception as e:
-            status.update(label="❌ 최종 보고서 작성 실패", state="error")
-            st.error(f"최종 보고서 오류: {e}")
+            print(f"[Fallback] 최종 수정 실패 ({type(e).__name__}: {e}) — 이미 만든 초안으로 계속합니다.")
+            st.warning(f"⚠️ 최종 수정 실패 — 초안으로 계속 진행합니다: {e}")
+            st.session_state.final_report = draft
+            st.session_state.tuned_text = draft
+        if not is_publishable_text(st.session_state.tuned_text):
+            status.update(label="❌ 본문이 비어 발행할 수 없습니다", state="error")
+            st.error(f"최종 본문이 비었거나 너무 짧습니다 (chars={len((st.session_state.tuned_text or '').strip())}).")
             st.stop()
 
         # ── SEO ──
