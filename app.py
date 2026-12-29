@@ -372,6 +372,11 @@ except Exception:
 
 if _debug_on:
     with st.expander("🩺 NVIDIA API 연결 점검 (디버그)", expanded=True):
+        _cf_ready = _pipeline_module.cloudflare_image_configured()
+        st.caption(
+            "🎨 이미지 엔진: 1순위 Cloudflare Workers AI flux-1-schnell "
+            f"({'설정됨' if _cf_ready else '미설정 — NVIDIA 폴백'}) → 실패 시 NVIDIA FLUX 체인"
+        )
         if st.button("1) 이미지 엔드포인트 점검", key="dbg_img_probe"):
             for r in _pipeline_module.debug_image_endpoints():
                 st.write(f"**{r['name']}** — HTTP {r['status']} · {r['detail'][:280]}")
@@ -585,7 +590,12 @@ if st.session_state.phase == 1:
         st.session_state.combined_critique = combined_crit
 
         # ── 4단계: 이미지 자동 생성 ──
-        st.write("🎨 [3/5] AI가 블로그용 삽화를 생성하는 중 (NVIDIA FLUX)...")
+        _img_engine = (
+            "Cloudflare FLUX.1 schnell → NVIDIA 폴백"
+            if _pipeline_module.cloudflare_image_configured()
+            else "NVIDIA FLUX (Cloudflare 미설정)"
+        )
+        st.write(f"🎨 [3/5] AI가 블로그용 삽화를 생성하는 중 ({_img_engine})...")
         image_prompts = re.findall(r'\[IMAGE_PROMPT:\s*(.*?)\]', combined_crit, re.DOTALL)
         image_paths = []
         for idx, prompt in enumerate(image_prompts[:3]):

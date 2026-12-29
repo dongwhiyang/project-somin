@@ -9,8 +9,10 @@
 모든 LLM/이미지 호출은 NVIDIA_API_KEY 하나로 NVIDIA NIM 오픈 무료 모델을 사용합니다.
   - 텍스트(주제·초안·비판·수정·SEO): LiteLLM 경유 OpenAI 호환
     `https://integrate.api.nvidia.com/v1` — NVIDIA_TEXT_MODELS 폴백 체인
-  - 삽화 생성: NVIDIA Visual GenAI NIM REST
-    `https://ai.api.nvidia.com/v1/genai/black-forest-labs/...` (FLUX.2 Klein 등)
+  - 삽화 생성: Cloudflare Workers AI REST 1순위 (무료·카드 불필요)
+    `https://api.cloudflare.com/client/v4/accounts/{id}/ai/run/@cf/black-forest-labs/flux-1-schnell`
+    (CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN 미설정·실패 시 NVIDIA Visual GenAI NIM 폴백:
+     `https://ai.api.nvidia.com/v1/genai/black-forest-labs/...` FLUX.2 Klein 등)
 
 (함수명에 남아 있는 deepseek / qwen / mistral / nvidia / llama 는
  기존 호출부와의 호환을 위해 유지한 이름이며, 실제 호출은 모두 NVIDIA NIM입니다.)
@@ -95,6 +97,16 @@ NVIDIA_IMAGE_ENDPOINTS = [
         "max_prompt": 6000,
     },
 ]
+
+# Cloudflare Workers AI 이미지 생성 — 1순위 엔진 (무료·카드 불필요)
+#   모델: @cf/black-forest-labs/flux-1-schnell
+#   POST https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/black-forest-labs/flux-1-schnell
+#   Body: {"prompt": "...", "steps": 4}  (prompt 최대 2048자, steps 최대 8·기본 4)
+#   응답: {"result": {"image": "<base64 JPEG>"}, "success": true}  (raw 이미지 바이트 응답도 방어적으로 처리)
+#   시크릿: CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN — GitHub Actions env 와 Streamlit Secrets 양쪽에서 읽음
+CLOUDFLARE_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+CLOUDFLARE_MAX_PROMPT = 2048
+CLOUDFLARE_IMAGE_STEPS = 4
 
 # ─────────────────────────────────────────────
 # LiteLLM 모델 매핑 (모두 NVIDIA NIM — NVIDIA_API_KEY 하나로 호출)
@@ -1072,9 +1084,168 @@ def run_cross_critique(draft: str, topic: str) -> dict:
 
 
 # ═════════════════════════════════════════════
-#  이미지 생성: NVIDIA Visual GenAI NIM (cosmos3-nano 우선, FLUX 폴백)
+#  이미지 생성: Cloudflare Workers AI(flux-1-schnell) 1순위 → NVIDIA Visual GenAI NIM 폴백
 #  (호환을 위해 함수명 generate_image_from_nvidia 는 유지)
 # ═════════════════════════════════════════════
+IMAGE_PROMPT_SUFFIX = (
+    "strictly no text, no letters, no words, no symbols, "
+    "no signs, no labels, photorealistic, clean composition"
+)
+
+
+def _secret_or_env(name: str) -> str:
+    """환경변수 우선, 없으면 Streamlit Secrets 에서 값을 읽습니다."""
+    val = (os.getenv(name, "") or "").strip()
+    if val:
+        return val
+    try:  # Streamlit 앱 런타임이면 st.secrets도 확인
+        import streamlit as st
+        val = str(st.secrets.get(name, "") or "").strip()
+    except Exception:
+        val = ""
+    return val
+
+
+def _cloudflare_credentials() -> tuple:
+    return (
+        _secret_or_env("CLOUDFLARE_ACCOUNT_ID"),
+        _secret_or_env("CLOUDFLARE_API_TOKEN"),
+    )
+
+
+def cloudflare_image_configured() -> bool:
+    """Cloudflare Workers AI 이미지 생성에 필요한 시크릿 2개가 모두 있는지."""
+    account_id, api_token = _cloudflare_credentials()
+    return bool(account_id and api_token)
+
+
+def _cloudflare_image_url(account_id: str) -> str:
+    return (
+        f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/"
+        f"{CLOUDFLARE_IMAGE_MODEL}"
+    )
+
+
+def _build_cloudflare_prompt(prompt: str) -> str:
+    """flux-1-schnell prompt 최대 2048자 제한을 지켜 영문 프롬프트 + 안전 접미사를 만듭니다."""
+    suffix = f", {IMAGE_PROMPT_SUFFIX}"
+    base = re.sub(r"\s+", " ", prompt or "").strip() or "civil engineering construction site illustration"
+    limit = max(1, CLOUDFLARE_MAX_PROMPT - len(suffix))
+    if len(base) > limit:
+        base = base[:limit].rstrip(" ,;")
+    return f"{base}{suffix}"
+
+
+def _decode_cloudflare_image(response) -> tuple:
+    """Cloudflare 응답을 이미지 바이트로 변환합니다.
+
+    JSON `{"result": {"image": "<base64>"}, "success": true}` 와 raw 이미지 바이트 응답을
+    모두 안전하게 처리합니다. 반환: (image_bytes, error_message)
+    """
+    content = getattr(response, "content", b"") or b""
+    headers = getattr(response, "headers", None)
+    try:
+        content_type = str(headers.get("Content-Type", "") or "").lower() if headers is not None else ""
+    except Exception:
+        content_type = ""
+
+    stripped = content.lstrip()
+    looks_json = stripped[:1] == b"{" or "json" in content_type
+    raw_is_image = (
+        content[:3] == b"\xff\xd8\xff"        # JPEG
+        or content[:8] == b"\x89PNG\r\n\x1a\n"  # PNG
+        or content[:4] == b"RIFF"              # WebP
+        or content_type.startswith("image/")
+    )
+    if raw_is_image and not looks_json:
+        return content, ""
+
+    data = None
+    try:
+        data = response.json()
+    except Exception:
+        try:
+            data = json.loads(content.decode("utf-8", "ignore"))
+        except Exception:
+            data = None
+
+    if isinstance(data, dict):
+        if data.get("success") is False:
+            errs = data.get("errors") or data.get("messages") or ""
+            return b"", f"cloudflare success=false: {str(errs)[:200]}"
+        result = data.get("result")
+        b64 = ""
+        if isinstance(result, dict):
+            b64 = result.get("image") or ""
+        if not b64 and isinstance(data.get("image"), str):
+            b64 = data["image"]
+        if isinstance(b64, str) and b64.strip():
+            b64 = b64.strip()
+            if b64.startswith("data:"):
+                b64 = b64.split(",", 1)[-1]
+            try:
+                return base64.b64decode(b64), ""
+            except Exception as e:
+                return b"", f"cloudflare base64 디코딩 실패: {type(e).__name__}: {str(e)[:120]}"
+        return b"", f"cloudflare result.image 없음: {str(data)[:160]}"
+
+    if content and not content_type.startswith("text/"):
+        # JSON 도 이미지 시그니처도 아니지만 텍스트가 아니면 raw 이미지로 간주
+        return content, ""
+    return b"", f"cloudflare 응답 해석 불가 (Content-Type={content_type or '없음'}, {len(content)} bytes)"
+
+
+def _cloudflare_generate_image(prompt: str, idx: int) -> tuple:
+    """Cloudflare Workers AI flux-1-schnell 로 삽화 1장 생성. 반환: (파일경로, 오류문자열)."""
+    account_id, api_token = _cloudflare_credentials()
+    if not (account_id and api_token):
+        return "", "Cloudflare 시크릿(CLOUDFLARE_ACCOUNT_ID/CLOUDFLARE_API_TOKEN) 미설정"
+
+    url = _cloudflare_image_url(account_id)
+    headers = {
+        "Authorization": f"Bearer {api_token}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    payload = {
+        "prompt": _build_cloudflare_prompt(prompt),
+        "steps": CLOUDFLARE_IMAGE_STEPS,
+    }
+    try:
+        print("[Cloudflare image] 시도: flux-1-schnell")
+        response = requests.post(url, headers=headers, json=payload, timeout=180)
+        print(f"[Cloudflare image] HTTP {response.status_code}")
+        if response.status_code != 200:
+            msg = f"cloudflare HTTP {response.status_code}: {(getattr(response, 'text', '') or '')[:200]}"
+            print(f"Cloudflare image 오류 {msg}")
+            return "", msg
+
+        img_content, decode_err = _decode_cloudflare_image(response)
+        if not img_content:
+            msg = f"cloudflare: 이미지 없음 ({decode_err})"
+            print(f"Cloudflare image 오류 {msg}")
+            return "", msg
+
+        os.makedirs("images", exist_ok=True)
+        filename = f"images/generated_{int(time.time())}_{idx}.jpg"
+        with open(filename, "wb") as f:
+            f.write(img_content)
+        print(f"Successfully saved image (Cloudflare/flux-1-schnell): {filename}")
+        return filename, ""
+    except Exception as e:
+        msg = f"cloudflare: {type(e).__name__}: {str(e)[:200]}"
+        print(f"Cloudflare image generation failed: {e}")
+        return "", msg
+
+
+def generate_image_from_cloudflare(prompt: str, idx: int) -> str:
+    """Cloudflare Workers AI 로 삽화 생성(1순위 엔진). 실패 시 예외 없이 빈 문자열."""
+    path, error = _cloudflare_generate_image(prompt, idx)
+    if not path and error:
+        print(f"Cloudflare image 실패: {error}")
+    return path
+
+
 def _nvidia_image_headers(api_key: str) -> dict:
     return {
         "Authorization": f"Bearer {api_key}",
@@ -1111,25 +1282,37 @@ def _nvidia_finish_reason(data: dict):
 
 
 def generate_image_from_nvidia(prompt: str, idx: int) -> str:
-    """NVIDIA Visual GenAI NIM으로 삽화를 생성합니다 (cosmos3-nano → flux.2-klein-4b → flux-3-image-klein 순).
+    """삽화를 생성합니다: Cloudflare Workers AI(flux-1-schnell) 1순위 → NVIDIA Visual GenAI NIM 폴백
+    (flux.2-klein-4b → flux-3-image-klein → cosmos3-nano 순).
 
+    Cloudflare 시크릿이 없거나 호출이 실패하면 NVIDIA 체인으로 자연스럽게 넘어갑니다.
     실패해도 예외를 던지지 않고 빈 문자열을 반환해 파이프라인은 이미지 없이 계속 진행합니다.
     마지막 실패 사유는 LAST_IMAGE_ERROR 에 남습니다.
     """
     global LAST_IMAGE_ERROR
-    strict_prompt = (
-        f"{prompt}, strictly no text, no letters, no words, no symbols, "
-        "no signs, no labels, photorealistic, clean composition"
-    )
+    errors = []
+
+    # 1순위: Cloudflare Workers AI (무료·카드 불필요). 시크릿 없으면 조용히 NVIDIA 폴백.
+    if cloudflare_image_configured():
+        cf_path, cf_error = _cloudflare_generate_image(prompt, idx)
+        if cf_path:
+            LAST_IMAGE_ERROR = ""
+            return cf_path
+        if cf_error:
+            errors.append(cf_error)
+    else:
+        print("Cloudflare image: 시크릿 미설정 — NVIDIA 폴백 체인으로 진행")
+
+    strict_prompt = f"{prompt}, {IMAGE_PROMPT_SUFFIX}"
 
     api_key = _nvidia_api_key()
     if not api_key:
-        LAST_IMAGE_ERROR = "NVIDIA_API_KEY가 설정되지 않았습니다."
+        errors.append("NVIDIA_API_KEY가 설정되지 않았습니다.")
         print("NVIDIA image: NVIDIA_API_KEY 없음")
+        LAST_IMAGE_ERROR = " | ".join(errors) or "알 수 없는 오류"
         return ""
 
     headers = _nvidia_image_headers(api_key)
-    errors = []
 
     for ep in NVIDIA_IMAGE_ENDPOINTS:
         name = ep.get("name") or ep["url"].split("/")[-1]
@@ -1181,12 +1364,48 @@ def generate_image_from_nvidia(prompt: str, idx: int) -> str:
 
 
 def debug_image_endpoints(prompt: str = "a modern construction site at sunrise, photorealistic, no text, no letters") -> list:
-    """각 NVIDIA 이미지 엔드포인트에 테스트 요청을 보내 HTTP 상태·응답을 돌려줍니다 (앱 디버그 패널용)."""
+    """Cloudflare(1순위) 와 각 NVIDIA 이미지 엔드포인트에 테스트 요청을 보내 HTTP 상태·응답을 돌려줍니다."""
+    results = []
+
+    # 1순위 Cloudflare Workers AI 점검
+    cf_account_id, cf_token = _cloudflare_credentials()
+    cf_url = _cloudflare_image_url(cf_account_id) if cf_account_id else "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/" + CLOUDFLARE_IMAGE_MODEL
+    if cf_account_id and cf_token:
+        try:
+            r = requests.post(
+                cf_url,
+                headers={
+                    "Authorization": f"Bearer {cf_token}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                json={"prompt": _build_cloudflare_prompt(prompt), "steps": CLOUDFLARE_IMAGE_STEPS},
+                timeout=180,
+            )
+            detail = (getattr(r, "text", "") or "")[:300]
+            if r.status_code == 200:
+                img_bytes, decode_err = _decode_cloudflare_image(r)
+                if img_bytes:
+                    detail = f"이미지 생성됨 ({len(img_bytes)} bytes, JPEG/PNG)"
+                else:
+                    detail = f"이미지 없음 · {decode_err}"
+            results.append({"name": "cloudflare flux-1-schnell (1순위)", "url": cf_url, "status": r.status_code, "detail": detail})
+        except Exception as e:
+            results.append({"name": "cloudflare flux-1-schnell (1순위)", "url": cf_url, "status": 0,
+                            "detail": f"{type(e).__name__}: {str(e)[:200]}"})
+    else:
+        results.append({
+            "name": "cloudflare flux-1-schnell (1순위)",
+            "url": cf_url,
+            "status": 0,
+            "detail": "CLOUDFLARE_ACCOUNT_ID/CLOUDFLARE_API_TOKEN 미설정 — NVIDIA 폴백 체인 사용",
+        })
+
     api_key = _nvidia_api_key()
     if not api_key:
-        return [{"name": "-", "url": "-", "status": 0, "detail": "NVIDIA_API_KEY가 설정되지 않았습니다."}]
+        results.append({"name": "-", "url": "-", "status": 0, "detail": "NVIDIA_API_KEY가 설정되지 않았습니다."})
+        return results
     headers = _nvidia_image_headers(api_key)
-    results = []
     for ep in NVIDIA_IMAGE_ENDPOINTS:
         name = ep.get("name") or ep["url"].split("/")[-1]
         payload = dict(ep["payload"])
