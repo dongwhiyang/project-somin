@@ -22,7 +22,10 @@ import re
 import json
 import io
 import time
+import shutil
 import base64
+import hashlib
+import subprocess
 import requests
 from litellm import completion
 from docx import Document
@@ -901,6 +904,243 @@ Goal: 초안의 기술적 논리와 가독성을 매섭게 비판해. 그리고 
 
 
 # ═════════════════════════════════════════════
+#  이미지 호스팅 — GitHub 리포 blog_images/ → raw.githubusercontent.com
+# ═════════════════════════════════════════════
+#  · GitHub Actions 러너(GITHUB_ACTIONS=true, persist-credentials: true, contents: write)에서는
+#    생성 이미지를 blog_images/{ts}_{idx}_{hash}.jpg 로 리사이즈·압축해 커밋·푸시하고
+#    https://raw.githubusercontent.com/<repo>/<branch>/blog_images/<file> 공개 URL 을 반환한다.
+#    (커밋 메시지에 [skip ci] 를 붙여 워크플로 재트리거를 막고, push 전 pull --rebase 로 충돌을 피한다.)
+#  · git push 가 불가능한 환경(Streamlit Cloud·로컬)은 freeimage.host 를 시도하고,
+#    실패하면 data: URI 폴백 없이 빈 문자열을 반환해 이미지만 생략한다.
+#    (2MB대 base64 data: URI 는 Blogger API 가 'Request contains an invalid argument.' 로 거부한다.)
+BLOG_IMAGE_DIR = "blog_images"
+BLOG_IMAGE_MAX_SIDE = 1024
+BLOG_IMAGE_JPEG_QUALITY = 85
+BLOG_IMAGE_URL_VERIFY_ATTEMPTS = 8
+BLOG_IMAGE_URL_VERIFY_DELAY = 2.0
+FREEIMAGE_API_URL = "https://freeimage.host/api/1/upload"
+FREEIMAGE_API_KEY = "6d207e02198a847aa98d0a2a901485a5"
+
+
+def _blog_image_repo_and_branch() -> tuple:
+    repo = (os.getenv("GITHUB_REPOSITORY", "") or "").strip() or "dongwhiyang/project-somin"
+    branch = (os.getenv("BLOG_IMAGE_BRANCH", "") or "").strip()
+    if not branch:
+        branch = (os.getenv("GITHUB_REF_NAME", "") or "").strip() or "main"
+        # PR 브랜치·태그 등 'main' 이 아닌 ref 는 원본 블로그 이미지 경로로 쓰지 않는다.
+        if branch != "main":
+            branch = "main"
+    return repo, branch
+
+
+def _run_git(args, timeout: int = 90):
+    """git 명령 실행 → (returncode, stdout, stderr). 예외는 실패 코드로 반환."""
+    try:
+        proc = subprocess.run(
+            ["git"] + list(args),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+    except Exception as e:
+        return 1, "", f"{type(e).__name__}: {e}"
+
+
+def git_push_available() -> bool:
+    """GitHub Actions 러너에서 git push 가 가능한지 확인한다(로컬·Streamlit 은 False)."""
+    if (os.getenv("GITHUB_ACTIONS", "") or "").lower() != "true":
+        return False
+    code, out, err = _run_git(["remote", "get-url", "origin"], timeout=15)
+    if code != 0 or "github.com" not in out:
+        print(f"[BlogImage] git 원격 확인 실패(code={code}, out={out[:120]!r}, err={err[:160]!r}) — GitHub 이미지 호스팅 불가", flush=True)
+        return False
+    return True
+
+
+def _compress_blog_image(src_path: str, dst_path: str) -> bool:
+    """삽화를 최대 1024px JPEG(품질 85)로 리사이즈·압축한다. Pillow 가 없거나 실패하면 False."""
+    try:
+        from PIL import Image
+        os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+        with Image.open(src_path) as im:
+            im = im.convert("RGB")
+            w, h = im.size
+            scale = min(1.0, float(BLOG_IMAGE_MAX_SIDE) / float(max(w, h) or 1))
+            if scale < 1.0:
+                im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+            im.save(dst_path, format="JPEG", quality=BLOG_IMAGE_JPEG_QUALITY, optimize=True)
+        return True
+    except Exception as e:
+        print(f"[BlogImage] Pillow 압축 실패({type(e).__name__}: {str(e)[:160]}) — 원본 복사로 대체", flush=True)
+        return False
+
+
+def _verify_public_image_url(url: str, attempts: int = None, delay: float = None) -> bool:
+    """raw.githubusercontent.com URL 이 HTTP 200 으로 접근되는지 가볍게 확인한다(CDN 전파 지연 대비 재시도)."""
+    attempts = int(attempts or BLOG_IMAGE_URL_VERIFY_ATTEMPTS)
+    delay = float(BLOG_IMAGE_URL_VERIFY_DELAY if delay is None else delay)
+    for attempt in range(1, attempts + 1):
+        try:
+            res = requests.get(url, timeout=15, stream=True)
+            status = getattr(res, "status_code", 0)
+            try:
+                res.close()
+            except Exception:
+                pass
+            if status == 200:
+                print(f"[BlogImage] 공개 URL 확인 HTTP 200 (시도 {attempt}/{attempts}): {url}", flush=True)
+                return True
+            print(f"[BlogImage] 공개 URL HTTP {status} (시도 {attempt}/{attempts}): {url}", flush=True)
+        except Exception as e:
+            print(f"[BlogImage] 공개 URL 확인 오류({type(e).__name__}: {str(e)[:120]}) (시도 {attempt}/{attempts})", flush=True)
+        if attempt < attempts:
+            time.sleep(delay)
+    return False
+
+
+def upload_image_to_github_repo(local_path: str, idx: int = 0, commit_message: str = None) -> str:
+    """생성 이미지를 리포 blog_images/ 로 복사·압축해 커밋·푸시하고 raw.githubusercontent.com URL 을 반환.
+
+    GitHub Actions 러너가 아니거나 어느 단계든 실패하면 빈 문자열을 반환한다(data: URI 폴백 없음).
+    """
+    if not git_push_available():
+        print("[BlogImage] GitHub push 불가 환경 — GitHub 이미지 호스팅을 건너뜁니다", flush=True)
+        return ""
+    if not local_path or not os.path.exists(local_path):
+        print(f"[BlogImage] 이미지 파일 없음: {local_path}", flush=True)
+        return ""
+
+    repo, branch = _blog_image_repo_and_branch()
+    try:
+        with open(local_path, "rb") as f:
+            raw = f.read()
+        digest = hashlib.sha1(raw).hexdigest()[:8]
+        src_size = len(raw)
+    except Exception as e:
+        print(f"[BlogImage] 이미지 읽기 실패({type(e).__name__}: {e}): {local_path}", flush=True)
+        return ""
+
+    stem = f"{int(time.time())}_{int(idx)}_{digest}"
+    dst_path = os.path.join(BLOG_IMAGE_DIR, f"{stem}.jpg")
+    used_original = False
+    if not _compress_blog_image(local_path, dst_path):
+        # Pillow 미설치/실패 시 원본 확장자를 유지해 복사(확장자와 실제 포맷 불일치 방지)
+        ext = os.path.splitext(local_path)[1].lower().lstrip(".") or "jpg"
+        if ext == "jpeg":
+            ext = "jpg"
+        dst_path = os.path.join(BLOG_IMAGE_DIR, f"{stem}.{ext}")
+        os.makedirs(BLOG_IMAGE_DIR, exist_ok=True)
+        shutil.copyfile(local_path, dst_path)
+        used_original = True
+    try:
+        dst_size = os.path.getsize(dst_path)
+    except Exception:
+        dst_size = 0
+    print(
+        f"[BlogImage] 이미지 {idx} 준비: {dst_path} ({src_size} bytes → {dst_size} bytes"
+        f"{' · 원본 복사' if used_original else ' · JPEG Q' + str(BLOG_IMAGE_JPEG_QUALITY)})",
+        flush=True,
+    )
+
+    message = commit_message or f"chore: add blog image {idx} [skip ci]"
+    if "[skip ci]" not in message:
+        message = f"{message} [skip ci]"
+
+    # 1) 원격이 앞서 있을 수 있으니 rebase 로 맞춘 뒤 2) 이미지만 add/commit 3) push
+    code, out, err = _run_git(["pull", "--rebase", "--autostash", "origin", branch], timeout=120)
+    if code != 0:
+        print(f"[BlogImage] git pull --rebase 실패(code={code}): {(err or out)[:300]}", flush=True)
+        _run_git(["rebase", "--abort"], timeout=30)
+    else:
+        print(f"[BlogImage] git pull --rebase OK", flush=True)
+
+    code, out, err = _run_git(["add", "--", dst_path], timeout=30)
+    if code != 0:
+        print(f"[BlogImage] git add 실패(code={code}): {(err or out)[:300]}", flush=True)
+        return ""
+
+    code, out, err = _run_git(
+        [
+            "-c", "user.name=github-actions[bot]",
+            "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+            "commit", "-m", message, "--", dst_path,
+        ],
+        timeout=60,
+    )
+    combined = f"{out}\n{err}"
+    if code != 0 and "nothing to commit" not in combined and "no changes added" not in combined:
+        print(f"[BlogImage] git commit 실패(code={code}): {combined[:300]}", flush=True)
+        return ""
+    print(f"[BlogImage] git commit: {message}", flush=True)
+
+    push_ok = False
+    for attempt in (1, 2):
+        code, out, err = _run_git(["push", "origin", f"HEAD:{branch}"], timeout=120)
+        if code == 0:
+            push_ok = True
+            print(f"[BlogImage] git push origin HEAD:{branch} OK (시도 {attempt}): {dst_path}", flush=True)
+            break
+        print(f"[BlogImage] git push 실패(code={code}, 시도 {attempt}): {(err or out)[:300]}", flush=True)
+        if attempt == 1:
+            code2, out2, err2 = _run_git(["pull", "--rebase", "--autostash", "origin", branch], timeout=120)
+            if code2 != 0:
+                print(f"[BlogImage] push 재시도 전 rebase 실패(code={code2}): {(err2 or out2)[:300]}", flush=True)
+                _run_git(["rebase", "--abort"], timeout=30)
+                break
+    if not push_ok:
+        return ""
+
+    raw_url = f"https://raw.githubusercontent.com/{repo}/{branch}/{BLOG_IMAGE_DIR}/{os.path.basename(dst_path)}"
+    if not _verify_public_image_url(raw_url):
+        print(f"[BlogImage] 공개 URL 이 HTTP 200 으로 확인되지 않아 이미지를 생략합니다: {raw_url}", flush=True)
+        return ""
+    print(f"[BlogImage] 공개 이미지 URL: {raw_url}", flush=True)
+    return raw_url
+
+
+def upload_to_freeimage(img_path: str) -> str:
+    """freeimage.host 업로드(로컬·Streamlit 등 git push 불가 환경용). 결과를 항상 로그로 남긴다."""
+    try:
+        with open(img_path, "rb") as f:
+            b64_data = base64.b64encode(f.read()).decode("utf-8")
+        res = requests.post(
+            FREEIMAGE_API_URL,
+            data={"key": FREEIMAGE_API_KEY, "action": "upload", "source": b64_data},
+            timeout=30,
+        )
+        print(
+            f"[BlogImage] freeimage.host HTTP {res.status_code}: {(getattr(res, 'text', '') or '')[:200]}",
+            flush=True,
+        )
+        if res.status_code == 200:
+            return res.json().get("image", {}).get("url", "") or ""
+    except Exception as e:
+        print(f"[BlogImage] freeimage.host 오류: {type(e).__name__}: {str(e)[:200]}", flush=True)
+    return ""
+
+
+def upload_image_for_blog(local_path: str, idx: int = 0) -> str:
+    """삽화 1장을 공개 URL 로 호스팅한다.
+
+    GitHub 리포(1순위) → freeimage.host(2순위) → 실패 시 빈 문자열.
+    data: URI 폴백은 하지 않는다(Blogger API 가 거대한 data: URI 본문을 거부함).
+    """
+    url = upload_image_to_github_repo(local_path, idx)
+    if url:
+        return url
+    url = upload_to_freeimage(local_path)
+    if url:
+        print(f"[BlogImage] freeimage.host 대체 사용: {url}", flush=True)
+        return url
+    print(
+        f"[BlogImage] 이미지 {idx} 호스팅 실패 — data: URI 폴백 없이 이미지만 생략합니다: {local_path}",
+        flush=True,
+    )
+    return ""
+
+
+# ═════════════════════════════════════════════
 #  3단계: NVIDIA NIM 재수정 (통합 비판 수용)
 # ═════════════════════════════════════════════
 def revise_with_deepseek(draft: str, critique: str, topic: str, image_paths: list = None) -> str:
@@ -933,44 +1173,23 @@ Goal: 제공된 초안과 비판 내용을 바탕으로 완성형 블로그 포�
         retry_on_length=True,
     )
     
-    # 이미지 호스팅 업로드 헬퍼
-    def upload_to_freeimage(img_path):
-        try:
-            with open(img_path, "rb") as f:
-                b64_data = base64.b64encode(f.read()).decode('utf-8')
-            res = requests.post(
-                "https://freeimage.host/api/1/upload", 
-                data={'key': '6d207e02198a847aa98d0a2a901485a5', 'action': 'upload', 'source': b64_data},
-                timeout=30
-            )
-            if res.status_code == 200:
-                return res.json().get("image", {}).get("url", "")
-        except Exception as e:
-            print(f"Image upload failed: {e}")
-        return ""
-
-    # 사후 처리: 플레이스홀더를 실제 이미지 태그로 치환
+    # 사후 처리: 플레이스홀더를 실제 이미지 태그로 치환 (호스팅 실패 시 이미지 생략 — data: URI 폴백 금지)
     if image_paths:
         for i, path in enumerate(image_paths):
             try:
-                public_url = upload_to_freeimage(path)
-                if public_url:
-                    img_tag = f"![삽화 {i}]({public_url})"
-                else:
-                    # 실패 시 기존 Base64 폴백
-                    with open(path, "rb") as f:
-                        b64 = base64.b64encode(f.read()).decode('utf-8')
-                        mime = "jpeg" if str(path).lower().endswith((".jpg", ".jpeg")) else "png"
-                        img_tag = f"![삽화 {i}](data:image/{mime};base64,{b64})"
-                        
+                public_url = upload_image_for_blog(path, i)
+                img_tag = f"![삽화 {i}]({public_url})" if public_url else ""
                 final_text = final_text.replace(f"[IMAGE_PLACE_HOLDER_{i}]", img_tag)
                 final_text = final_text.replace(f"[IMAGE_PLACEHOLDER_{i}]", img_tag)
-            except Exception:
+            except Exception as e:
+                print(f"[BlogImage] 이미지 {i} 치환 실패({type(e).__name__}: {e}) — 생략", flush=True)
                 continue
-    
-    # 기타 잔여 태그 제거 (이미지 생성 실패 시 남는 자리표시자도 함께 제거)
+
+    # 기타 잔여 태그 제거 (이미지 생성·호스팅 실패 시 남는 자리표시자도 함께 제거)
     final_text = re.sub(r'\[IMAGE_PLACE_?HOLDER_\d+\]', '', final_text)
-    final_text = re.sub(r'\[IMAGE_PROMPT:.*?\]', '', final_text, flags=re.DOTALL).strip()
+    final_text = re.sub(r'\[IMAGE_PROMPT:.*?\]', '', final_text, flags=re.DOTALL)
+    # 방어: 어떤 경로로든 data: URI 이미지가 들어오면 제거
+    final_text = re.sub(r'!\[[^\]]*\]\(data:[^)]*\)', '', final_text).strip()
     
     return final_text
 

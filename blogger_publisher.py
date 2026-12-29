@@ -91,6 +91,20 @@ class BloggerPublisher:
         self.service = build('blogger', 'v3', credentials=creds)
         return self.service
 
+    def _strip_data_uri_images(self, html_content):
+        """data: URI 이미지는 Blogger API 가 거부하므로(본문 비대화) 제거한다."""
+        cleaned, n_tag = re.subn(
+            r'<img\b[^>]*\bsrc\s*=\s*["\']data:[^"\']*["\'][^>]*>',
+            '',
+            html_content or '',
+            flags=re.IGNORECASE,
+        )
+        cleaned, n_md = re.subn(r'!\[[^\]]*\]\(data:[^)]*\)', '', cleaned)
+        removed = n_tag + n_md
+        if removed:
+            self.log(f"[방어] data: URI 이미지 {removed}개를 본문에서 제거했습니다")
+        return cleaned
+
     def publish(self, title, html_content, tags=[]):
         """Blogger 발행 + SEO 최적화 (JSON-LD 자동 삽입)"""
         if not self.blog_id:
@@ -99,14 +113,20 @@ class BloggerPublisher:
         try:
             self.log("[연결] 구글 Blogger API 연결 중...")
             service = self._get_service()
-            
+
+            # 방어: data: URI 이미지 제거 (Blogger API 400 invalid argument 원인)
+            html_content = self._strip_data_uri_images(html_content)
+
             # SEO: JSON-LD 구조화 데이터 삽입
             jsonld = self._build_jsonld(title, html_content, tags)
             html_content = jsonld + html_content
             self.log(f"[SEO] JSON-LD 구조화 데이터 삽입 완료")
             
-            # 본문에서 이미지 URL 추출 (썸네일 인식용 보조 필드)
-            img_urls = re.findall(r'<img [^>]*src="([^"]+)"', html_content)
+            # 본문에서 이미지 URL 추출 (썸네일 인식용 보조 필드 — data: URI 제외)
+            img_urls = [
+                url for url in re.findall(r'<img [^>]*src="([^"]+)"', html_content)
+                if not url.lower().startswith("data:")
+            ]
             
             body = {
                 'kind': 'blogger#post',
@@ -142,8 +162,11 @@ class BloggerPublisher:
         """JSON-LD BlogPosting 스키마 생성"""
         plain_text = re.sub(r'<[^>]+>', '', html_content)
         meta_desc = plain_text[:160].strip()
-        img_match = re.search(r'<img [^>]*src="([^"]+)"', html_content)
-        image_url = img_match.group(1) if img_match else ""
+        img_urls = [
+            url for url in re.findall(r'<img [^>]*src="([^"]+)"', html_content)
+            if not url.lower().startswith("data:")
+        ]
+        image_url = img_urls[0] if img_urls else ""
         
         article = {
             "@context": "https://schema.org",
